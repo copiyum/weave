@@ -1,0 +1,22 @@
+[package]
+name = "weave-node"
+description = "Node-API bindings for the Project Weave authorization engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "3.4", default-features = false, features = ["napi8"] }
+napi-derive = "3.3"
+weave-core = { path = "../../crates/weave-core" }
+weave-memory = { path = "../../crates/weave-memory" }
+
+[build-dependencies]
+napi-build = "2.2"
+
+# napi's generated Node-API registration uses unsafe FFI internally. The
+# semantic Rust crates inherit the workspace-wide unsafe_code = "forbid" lint;
+# this boundary crate intentionally relies on napi's audited macros instead.

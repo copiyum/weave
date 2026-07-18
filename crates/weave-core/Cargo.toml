@@ -1,0 +1,10 @@
+[package]
+name = "weave-core"
+description = "Deterministic semantic kernel and model compiler for Project Weave"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+

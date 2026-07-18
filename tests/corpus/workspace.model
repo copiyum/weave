@@ -1,0 +1,16 @@
+model corpus_v1
+context request { device_trusted: bool }
+condition trusted_request(request: request) = request.device_trusted == true
+type user
+type group { relation member: user | group#member }
+type folder {
+  relation viewer: user | group#member
+  permission view = viewer
+}
+type document {
+  relation parent: folder
+  relation viewer: user | group#member
+  relation blocked: user
+  permission view = (viewer | parent->view) - blocked
+  permission export = view & trusted_request(request)
+}

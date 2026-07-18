@@ -1,0 +1,7 @@
+# tenant|resource|relation|subject
+acme|group:eng|member|user:alice
+acme|folder:eng_docs|viewer|group:eng#member
+acme|document:report|parent|folder:eng_docs
+acme|document:public|viewer|user:bob
+acme|document:secret|viewer|user:alice
+acme|document:secret|blocked|user:alice

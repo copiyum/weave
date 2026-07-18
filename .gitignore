@@ -1,0 +1,13 @@
+/target/
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+node_modules/
+/packages/weave-node/*.node
+/docs/.docusaurus/
+/docs/build/
+/excalidraw.log
+/SECURITY.md
+/security.md
+.DS_Store
+*.log

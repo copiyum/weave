@@ -1,0 +1,8 @@
+# outcome|tenant|subject|permission|resource|context
+allow|acme|user:alice|view|document:report|-
+deny|acme|user:bob|view|document:report|-
+allow|acme|user:bob|view|document:public|-
+deny|acme|user:alice|view|document:secret|-
+indeterminate|acme|user:alice|export|document:report|-
+deny|acme|user:alice|export|document:report|device_trusted=false
+allow|acme|user:alice|export|document:report|device_trusted=true

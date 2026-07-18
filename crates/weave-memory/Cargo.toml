@@ -1,0 +1,13 @@
+[package]
+name = "weave-memory"
+description = "Exact-snapshot in-memory relationship adapter for Project Weave"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+weave-core = { path = "../weave-core" }
+
+[lints]
+workspace = true
+
