@@ -10,7 +10,7 @@ sidebar_position: 5
 - Relationships live in memory and disappear on restart.
 - Every revision retains a full immutable snapshot without garbage collection.
 - `listObjects` scans resources known through tuples; there is no reverse index.
-- Explain returns a bounded allow witness rather than a full proof tree.
+- Each allow decision carries a bounded witness rather than a full proof tree.
 - Conditions evaluate boolean equality only.
 - The engine is synchronous and designed for one application process.
 
@@ -42,10 +42,10 @@ Generated fuzz corpus, artifacts, native binaries, build output, logs, and depen
 ## Benchmark
 
 ```sh
-cargo run --release -p weave-memory --example benchmark -- direct
-cargo run --release -p weave-memory --example benchmark -- deep
-cargo run --release -p weave-memory --example benchmark -- negative
-cargo run --release -p weave-memory --example benchmark -- list
+cargo run --release -p weave-core --example benchmark -- direct
+cargo run --release -p weave-core --example benchmark -- deep
+cargo run --release -p weave-core --example benchmark -- negative
+cargo run --release -p weave-core --example benchmark -- list
 ```
 
 Profiles measure a direct grant, eight-level hierarchy, 1,000-edge denial, and a 100-object page over 1,000 visible resources. Results are machine-local engineering evidence, not service SLOs.

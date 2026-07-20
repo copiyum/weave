@@ -1,7 +1,4 @@
-import type { Config } from '@docusaurus/types'
-import type { Options, ThemeConfig } from '@docusaurus/preset-classic'
-
-const config: Config = {
+const config = {
   title: 'Weave',
   tagline: 'Authorization without a network hop',
   favicon: 'img/logo.svg',
@@ -22,14 +19,14 @@ const config: Config = {
         docs: {
           path: 'content',
           routeBasePath: '/',
-          sidebarPath: './sidebars.ts',
+          sidebarPath: './sidebars.js',
         },
         blog: false,
         sitemap: false,
         theme: {
           customCss: './src/css/custom.css',
         },
-      } satisfies Options,
+      },
     ],
   ],
   themeConfig: {
@@ -74,7 +71,7 @@ const config: Config = {
       ],
       copyright: `Copyright © ${new Date().getFullYear()} Weave contributors`,
     },
-  } satisfies ThemeConfig,
+  },
 }
 
-export default config
+module.exports = config

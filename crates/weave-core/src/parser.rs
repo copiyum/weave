@@ -18,7 +18,6 @@ pub(crate) struct ParsedContext {
 pub(crate) struct ParsedContextField {
     pub(crate) name: String,
     pub(crate) kind: String,
-    pub(crate) optional: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -80,7 +79,6 @@ enum TokenKind {
     Equals,
     EqualEqual,
     Dot,
-    Question,
     End,
 }
 
@@ -139,7 +137,6 @@ fn tokenize(source: &str) -> Result<Vec<Token>, ModelError> {
             }
             '=' => push_token(&mut tokens, TokenKind::Equals, token_line, token_column),
             '.' => push_token(&mut tokens, TokenKind::Dot, token_line, token_column),
-            '?' => push_token(&mut tokens, TokenKind::Question, token_line, token_column),
             '-' if chars.peek() == Some(&'>') => {
                 chars.next();
                 column += 1;
@@ -247,11 +244,9 @@ impl Parser {
             let field_name = self.take_identifier("context field name")?;
             self.expect(TokenKind::Colon, "`:` after context field name")?;
             let kind = self.take_identifier("context field type")?;
-            let optional = self.consume(&TokenKind::Question);
             fields.push(ParsedContextField {
                 name: field_name,
                 kind,
-                optional,
             });
         }
         Ok(ParsedContext { name, fields })

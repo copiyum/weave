@@ -3,11 +3,10 @@ use std::str::FromStr;
 use napi::{Error, Result, Status};
 use napi_derive::napi;
 use weave_core::{
-    AuthIr, CheckRequest, ContextValue, EntityRef, EvaluationCost, EvaluationLimits, Evaluator,
-    ListCursor, ListObjectsRequest, Mutation, Outcome, RelationshipTuple, RequestContext, Revision,
-    TenantId, compile_model,
+    AuthIr, CheckRequest, EntityRef, EvaluationCost, EvaluationLimits, Evaluator, ListCursor,
+    ListObjectsRequest, MemoryStore, Mutation, Outcome, RelationshipTuple, RequestContext,
+    Revision, TenantId, compile_model,
 };
-use weave_memory::MemoryStore;
 
 #[napi(object)]
 pub struct EngineLimits {
@@ -34,8 +33,7 @@ pub struct MutationInput {
 #[napi(object)]
 pub struct ContextInput {
     pub name: String,
-    pub value_type: String,
-    pub value: String,
+    pub value: bool,
 }
 
 #[napi(object)]
@@ -52,7 +50,6 @@ pub struct EvaluationCostOutput {
     pub work: u32,
     pub tuples_read: u32,
     pub max_depth: u32,
-    pub condition_fuel: u32,
 }
 
 #[napi(object)]
@@ -172,20 +169,6 @@ impl JsWeaveEngine {
     }
 
     #[napi]
-    pub fn explain(&self, request: CheckInput, revision: Option<String>) -> Result<DecisionOutput> {
-        let request = check_from_input(request)?;
-        let evaluator = Evaluator::new(&self.model, &self.store, self.limits);
-        let revision = match revision {
-            Some(value) => parse_revision(&value)?,
-            None => evaluator.latest_revision().map_err(js_error)?,
-        };
-        evaluator
-            .explain(&request, revision)
-            .map(|decision| decision_output(&decision))
-            .map_err(js_error)
-    }
-
-    #[napi]
     pub fn list_objects(&self, input: ListObjectsInput) -> Result<ListPageOutput> {
         let tenant = TenantId::new(input.tenant).map_err(js_error)?;
         let subject = parse_entity(&input.subject)?;
@@ -293,28 +276,7 @@ fn check_from_input(input: CheckInput) -> Result<CheckRequest> {
 fn context_from_input(input: Option<Vec<ContextInput>>) -> Result<RequestContext> {
     let mut context = RequestContext::new();
     for entry in input.unwrap_or_default() {
-        let value = match entry.value_type.as_str() {
-            "bool" => ContextValue::Bool(
-                entry
-                    .value
-                    .parse::<bool>()
-                    .map_err(|error| js_error(format!("invalid bool context value: {error}")))?,
-            ),
-            "string" => ContextValue::String(entry.value),
-            "int" => ContextValue::Integer(
-                entry
-                    .value
-                    .parse::<i64>()
-                    .map_err(|error| js_error(format!("invalid int context value: {error}")))?,
-            ),
-            _ => {
-                return Err(Error::new(
-                    Status::InvalidArg,
-                    "context valueType must be `bool`, `string`, or `int`".to_owned(),
-                ));
-            }
-        };
-        context.insert(entry.name, value).map_err(js_error)?;
+        context.insert(entry.name, entry.value).map_err(js_error)?;
     }
     Ok(context)
 }
@@ -357,7 +319,6 @@ fn cost_output(cost: EvaluationCost) -> EvaluationCostOutput {
         work: u32::try_from(cost.work).unwrap_or(u32::MAX),
         tuples_read: u32::try_from(cost.tuples_read).unwrap_or(u32::MAX),
         max_depth: u32::try_from(cost.max_depth).unwrap_or(u32::MAX),
-        condition_fuel: u32::try_from(cost.condition_fuel).unwrap_or(u32::MAX),
     }
 }
 

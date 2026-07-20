@@ -39,8 +39,7 @@ test('Node binding matches the shared Rust semantic corpus', () => {
         : [
             {
               name: rawContext.split('=')[0],
-              valueType: 'bool',
-              value: rawContext.split('=')[1],
+              value: rawContext.split('=')[1] === 'true',
             },
           ]
     const decision = engine.check(
@@ -51,7 +50,7 @@ test('Node binding matches the shared Rust semantic corpus', () => {
   }
 })
 
-test('batch, explain, and snapshot list use the same native engine', () => {
+test('batch and snapshot list use the same native engine', () => {
   const { engine, revision } = loadEngine()
   const report = {
     tenant: 'acme',
@@ -65,8 +64,6 @@ test('batch, explain, and snapshot list use the same native engine', () => {
     engine.batchCheck([report, denied], revision).map(({ outcome }) => outcome),
     ['allow', 'deny'],
   )
-  assert.equal(engine.explain(report, revision).witness.length, 3)
-
   engine.write([
     {
       operation: 'touch',

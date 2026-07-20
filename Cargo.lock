@@ -184,13 +184,6 @@ name = "weave-core"
 version = "0.1.0"
 
 [[package]]
-name = "weave-memory"
-version = "0.1.0"
-dependencies = [
- "weave-core",
-]
-
-[[package]]
 name = "weave-node"
 version = "0.1.0"
 dependencies = [
@@ -198,7 +191,6 @@ dependencies = [
  "napi-build",
  "napi-derive",
  "weave-core",
- "weave-memory",
 ]
 
 [[package]]

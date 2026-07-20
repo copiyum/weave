@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/weave-core", "crates/weave-memory", "packages/weave-node"]
+members = ["crates/weave-core", "packages/weave-node"]
 exclude = ["fuzz"]
 resolver = "3"
 

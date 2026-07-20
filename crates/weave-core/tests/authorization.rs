@@ -1,11 +1,10 @@
 use std::error::Error;
 
 use weave_core::{
-    CheckRequest, ContextValue, EntityRef, EvaluationErrorKind, EvaluationLimits, Evaluator,
-    InputErrorKind, ListObjectsRequest, Mutation, Outcome, RelationshipTuple, RequestContext,
-    TenantId, compile_model,
+    CheckRequest, EntityRef, EvaluationErrorKind, EvaluationLimits, Evaluator, InputErrorKind,
+    ListObjectsRequest, MemoryError, MemoryStore, Mutation, Outcome, RelationshipTuple,
+    RequestContext, TenantId, compile_model,
 };
-use weave_memory::MemoryStore;
 
 const MODEL: &str = r#"
 model workspace_v1
@@ -98,10 +97,8 @@ fn evaluates_nested_subject_sets_traversal_exclusion_and_batch() -> Result<(), B
         entity("document", "report")?,
     )?;
     let secret = CheckRequest::new(tenant, alice, "view", entity("document", "secret")?)?;
-    let explanation = evaluator.explain(&report, revision)?;
     let decisions = evaluator.batch_check(&[report, secret], revision)?;
 
-    assert_eq!(explanation.witness().len(), 3);
     assert_eq!(decisions[0].outcome(), Outcome::Allow);
     assert_eq!(decisions[0].witness().len(), 3);
     assert_eq!(decisions[1].outcome(), Outcome::Deny);
@@ -239,7 +236,7 @@ fn invalid_mutation_batch_is_atomic() -> Result<(), Box<dyn Error>> {
         .err()
         .ok_or("invalid batch unexpectedly succeeded")?;
     let input = match error {
-        weave_memory::MemoryError::InvalidTuple(input) => input,
+        MemoryError::InvalidTuple(input) => input,
         other => return Err(format!("unexpected store error: {other}").into()),
     };
     assert_eq!(input.kind(), InputErrorKind::InvalidSubjectType);
@@ -267,7 +264,7 @@ fn conditions_allow_deny_and_fail_closed_on_missing_context() -> Result<(), Box<
     );
 
     let mut denied_context = RequestContext::new();
-    denied_context.insert("device_trusted", ContextValue::Bool(false))?;
+    denied_context.insert("device_trusted", false)?;
     assert_eq!(
         evaluator
             .check(&base.clone().with_context(denied_context), revision)?
@@ -276,9 +273,8 @@ fn conditions_allow_deny_and_fail_closed_on_missing_context() -> Result<(), Box<
     );
 
     let mut allowed_context = RequestContext::new();
-    allowed_context.insert("device_trusted", ContextValue::Bool(true))?;
+    allowed_context.insert("device_trusted", true)?;
     let allowed = evaluator.check(&base.with_context(allowed_context), revision)?;
     assert_eq!(allowed.outcome(), Outcome::Allow);
-    assert_eq!(allowed.cost().condition_fuel, 1);
     Ok(())
 }

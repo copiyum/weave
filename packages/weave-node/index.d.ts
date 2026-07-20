@@ -5,7 +5,6 @@ export declare class WeaveEngine {
   write(mutations: Array<MutationInput>): string
   check(request: CheckInput, revision?: string | undefined | null): DecisionOutput
   batchCheck(requests: Array<CheckInput>, revision?: string | undefined | null): Array<DecisionOutput>
-  explain(request: CheckInput, revision?: string | undefined | null): DecisionOutput
   listObjects(input: ListObjectsInput): ListPageOutput
 }
 export type JsWeaveEngine = WeaveEngine
@@ -20,8 +19,7 @@ export interface CheckInput {
 
 export interface ContextInput {
   name: string
-  valueType: string
-  value: string
+  value: boolean
 }
 
 export interface CursorInput {
@@ -62,7 +60,6 @@ export interface EvaluationCostOutput {
   work: number
   tuplesRead: number
   maxDepth: number
-  conditionFuel: number
 }
 
 export interface ListObjectsInput {

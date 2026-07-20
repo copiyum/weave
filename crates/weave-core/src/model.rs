@@ -79,50 +79,16 @@ pub struct Relation {
     subjects: Vec<SubjectType>,
 }
 
-/// Scalar type accepted by a request context field.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum ContextValueType {
-    /// Boolean value.
-    Bool,
-    /// UTF-8 string value.
-    String,
-    /// Signed 64-bit integer value.
-    Integer,
-    /// Textual IP address; comparison functions are intentionally deferred.
-    IpAddress,
-}
-
-/// One typed field in a request context schema.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ContextField {
-    kind: ContextValueType,
-    optional: bool,
-}
-
-impl ContextField {
-    /// Returns the declared scalar type.
-    #[must_use]
-    pub const fn kind(&self) -> ContextValueType {
-        self.kind
-    }
-
-    /// Reports whether callers may omit the field when no condition reads it.
-    #[must_use]
-    pub const fn optional(&self) -> bool {
-        self.optional
-    }
-}
-
-/// Typed request context declaration.
+/// Boolean request context declaration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContextSchema {
-    fields: BTreeMap<Name, ContextField>,
+    fields: BTreeSet<Name>,
 }
 
 impl ContextSchema {
     /// Returns fields in canonical name order.
     #[must_use]
-    pub const fn fields(&self) -> &BTreeMap<Name, ContextField> {
+    pub const fn fields(&self) -> &BTreeSet<Name> {
         &self.fields
     }
 }
@@ -176,7 +142,7 @@ pub enum IrExpression {
     Relation(Name),
     /// Evaluate another permission on the current resource.
     Permission(Name),
-    /// Evaluate one typed request-context condition.
+    /// Evaluate one boolean request-context condition.
     Condition { name: Name, context: Name },
     /// Follow a relation and evaluate a relation on each target.
     TraverseRelation { relation: Name, target: Name },
@@ -251,12 +217,8 @@ impl AuthIr {
         let mut output = format!("model {}\n", self.name);
         for (context_name, context) in &self.contexts {
             output.push_str(&format!("context {context_name} {{\n"));
-            for (field_name, field) in &context.fields {
-                let optional = if field.optional { "?" } else { "" };
-                output.push_str(&format!(
-                    "  {field_name}: {}{optional}\n",
-                    format_context_type(field.kind)
-                ));
+            for field_name in &context.fields {
+                output.push_str(&format!("  {field_name}: bool\n"));
             }
             output.push_str("}\n");
         }
@@ -408,10 +370,10 @@ fn collect_contexts(
         if contexts.contains_key(&name) {
             return Err(duplicate("context", &name));
         }
-        let mut fields = BTreeMap::new();
+        let mut fields = BTreeSet::new();
         for field in parsed.fields {
-            let (field_name, field) = compile_context_field(field)?;
-            if fields.insert(field_name.clone(), field).is_some() {
+            let field_name = compile_context_field(field)?;
+            if !fields.insert(field_name.clone()) {
                 return Err(duplicate("context field", &field_name));
             }
         }
@@ -420,27 +382,18 @@ fn collect_contexts(
     Ok(contexts)
 }
 
-fn compile_context_field(parsed: ParsedContextField) -> Result<(Name, ContextField), ModelError> {
+fn compile_context_field(parsed: ParsedContextField) -> Result<Name, ModelError> {
     let name = Name::parse(parsed.name)?;
-    let kind = match parsed.kind.as_str() {
-        "bool" => ContextValueType::Bool,
-        "string" => ContextValueType::String,
-        "int" => ContextValueType::Integer,
-        "ip_address" => ContextValueType::IpAddress,
-        unsupported => {
-            return Err(ModelError::semantic(
-                ModelErrorKind::InvalidCondition,
-                format!("unsupported context field type `{unsupported}`"),
-            ));
-        }
-    };
-    Ok((
-        name,
-        ContextField {
-            kind,
-            optional: parsed.optional,
-        },
-    ))
+    if parsed.kind != "bool" {
+        return Err(ModelError::semantic(
+            ModelErrorKind::InvalidCondition,
+            format!(
+                "unsupported context field type `{}`; expected `bool`",
+                parsed.kind
+            ),
+        ));
+    }
+    Ok(name)
 }
 
 fn collect_conditions(
@@ -461,16 +414,10 @@ fn collect_conditions(
                 format!("condition `{name}` references unknown context `{context}`"),
             )
         })?;
-        let field_schema = schema.fields.get(&field).ok_or_else(|| {
-            ModelError::semantic(
+        if !schema.fields.contains(&field) {
+            return Err(ModelError::semantic(
                 ModelErrorKind::UnknownCondition,
                 format!("condition `{name}` references unknown field `{context}.{field}`"),
-            )
-        })?;
-        if field_schema.kind != ContextValueType::Bool {
-            return Err(ModelError::semantic(
-                ModelErrorKind::InvalidCondition,
-                format!("condition `{name}` requires boolean field `{context}.{field}`"),
             ));
         }
         conditions.insert(
@@ -844,15 +791,6 @@ fn format_subject_type(subject: &SubjectType) -> String {
         || subject.kind.to_string(),
         |relation| format!("{}#{relation}", subject.kind),
     )
-}
-
-const fn format_context_type(kind: ContextValueType) -> &'static str {
-    match kind {
-        ContextValueType::Bool => "bool",
-        ContextValueType::String => "string",
-        ContextValueType::Integer => "int",
-        ContextValueType::IpAddress => "ip_address",
-    }
 }
 
 fn format_expression(expression: &IrExpression) -> String {

@@ -52,6 +52,6 @@ document:report#parent@folder:docs
 
 Names begin with a lowercase letter and contain lowercase letters, digits, or underscores. Entity IDs are application-owned strings of 1–512 characters.
 
-Context schemas accept `bool`, `string`, `int`, and `ip_address`, with `?` for optional fields. The MVP condition evaluator intentionally supports boolean equality only.
+Context schemas and conditions support boolean fields and equality.
 
 The compiler rejects duplicate or unknown references, invalid subject sets, ambiguous relation/permission names, invalid traversals, and recursive exclusion. Positive relationship cycles are legal and terminate safely.

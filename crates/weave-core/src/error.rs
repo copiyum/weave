@@ -152,53 +152,6 @@ impl Display for InputError {
 
 impl Error for InputError {}
 
-/// Category for a relationship-reader failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReadErrorKind {
-    /// The requested snapshot does not exist or is no longer retained.
-    RevisionUnavailable,
-    /// The relationship source could not complete the read.
-    Unavailable,
-}
-
-/// Storage-independent relationship read failure.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReadError {
-    kind: ReadErrorKind,
-    message: String,
-}
-
-impl ReadError {
-    /// Creates a storage-independent read failure.
-    #[must_use]
-    pub fn new(kind: ReadErrorKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-        }
-    }
-
-    /// Returns the machine-readable error category.
-    #[must_use]
-    pub const fn kind(&self) -> ReadErrorKind {
-        self.kind
-    }
-
-    /// Returns a safe human-readable diagnostic.
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-}
-
-impl Display for ReadError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl Error for ReadError {}
-
 /// Broad category for a decision evaluation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EvaluationErrorKind {
@@ -247,13 +200,3 @@ impl Display for EvaluationError {
 }
 
 impl Error for EvaluationError {}
-
-impl From<ReadError> for EvaluationError {
-    fn from(error: ReadError) -> Self {
-        let kind = match error.kind {
-            ReadErrorKind::RevisionUnavailable => EvaluationErrorKind::RevisionUnavailable,
-            ReadErrorKind::Unavailable => EvaluationErrorKind::StoreUnavailable,
-        };
-        Self::new(kind, error.message)
-    }
-}

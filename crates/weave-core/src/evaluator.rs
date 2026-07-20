@@ -1,33 +1,9 @@
 use std::collections::BTreeSet;
 
-use crate::domain::{
-    ContextValue, EntityRef, RelationshipTuple, RequestContext, Revision, TenantId,
-};
-use crate::error::{EvaluationError, EvaluationErrorKind, InputError, InputErrorKind, ReadError};
+use crate::domain::{EntityRef, RelationshipTuple, RequestContext, Revision, TenantId};
+use crate::error::{EvaluationError, EvaluationErrorKind, InputError, InputErrorKind};
+use crate::memory::MemoryStore;
 use crate::model::{AuthIr, IrExpression, Name};
-
-/// Read-only relationship port consumed by the semantic evaluator.
-pub trait RelationshipReader {
-    /// Returns the latest coherent snapshot available to this reader.
-    fn latest_revision(&self) -> Result<Revision, ReadError>;
-
-    /// Reads one resource relation at an exact snapshot.
-    fn read_relation(
-        &self,
-        tenant: &TenantId,
-        resource: &EntityRef,
-        relation: &Name,
-        revision: Revision,
-    ) -> Result<Vec<RelationshipTuple>, ReadError>;
-
-    /// Lists resource identities known at an exact snapshot.
-    fn list_resources(
-        &self,
-        tenant: &TenantId,
-        resource_type: &Name,
-        revision: Revision,
-    ) -> Result<Vec<EntityRef>, ReadError>;
-}
 
 /// Hard bounds applied to every embedded evaluation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,8 +49,6 @@ pub struct EvaluationCost {
     pub tuples_read: usize,
     /// Deepest recursive evaluation level reached.
     pub max_depth: usize,
-    /// Bounded condition operations evaluated.
-    pub condition_fuel: usize,
 }
 
 /// One completed authorization decision with bounded allow evidence.
@@ -164,7 +138,7 @@ impl CheckRequest {
         })
     }
 
-    /// Replaces the request-scoped typed context.
+    /// Replaces the request-scoped boolean context.
     #[must_use]
     pub fn with_context(mut self, context: RequestContext) -> Self {
         self.context = context;
@@ -328,7 +302,7 @@ impl ListObjectsRequest {
         })
     }
 
-    /// Replaces the request-scoped typed context.
+    /// Replaces the request-scoped boolean context.
     #[must_use]
     pub fn with_context(mut self, context: RequestContext) -> Self {
         self.context = context;
@@ -364,32 +338,36 @@ impl ListPage {
     }
 }
 
-/// Pure evaluator over one compiled model and one relationship reader.
-pub struct Evaluator<'model, Reader> {
+/// Pure evaluator over one compiled model and its in-memory relationship store.
+pub struct Evaluator<'model> {
     model: &'model AuthIr,
-    reader: Reader,
+    store: &'model MemoryStore,
     limits: EvaluationLimits,
 }
 
-impl<'model, Reader: RelationshipReader> Evaluator<'model, Reader> {
+impl<'model> Evaluator<'model> {
     /// Creates an evaluator with explicit safety limits.
     #[must_use]
-    pub const fn new(model: &'model AuthIr, reader: Reader, limits: EvaluationLimits) -> Self {
+    pub const fn new(
+        model: &'model AuthIr,
+        store: &'model MemoryStore,
+        limits: EvaluationLimits,
+    ) -> Self {
         Self {
             model,
-            reader,
+            store,
             limits,
         }
     }
 
-    /// Evaluates a request at the reader's latest coherent snapshot.
+    /// Evaluates a request at the store's latest coherent snapshot.
     pub fn check_latest(&self, request: &CheckRequest) -> Result<Decision, EvaluationError> {
-        self.check(request, self.reader.latest_revision()?)
+        self.check(request, self.store.latest_revision()?)
     }
 
-    /// Returns the newest coherent snapshot advertised by the reader.
+    /// Returns the newest coherent snapshot retained by the store.
     pub fn latest_revision(&self) -> Result<Revision, EvaluationError> {
-        self.reader.latest_revision().map_err(EvaluationError::from)
+        self.store.latest_revision()
     }
 
     /// Evaluates a request at one exact relationship snapshot.
@@ -416,15 +394,6 @@ impl<'model, Reader: RelationshipReader> Evaluator<'model, Reader> {
             witness_truncated: state.witness_truncated,
             cost: state.cost,
         })
-    }
-
-    /// Evaluates a request and returns the same bounded evidence carried by a decision.
-    pub fn explain(
-        &self,
-        request: &CheckRequest,
-        revision: Revision,
-    ) -> Result<Decision, EvaluationError> {
-        self.check(request, revision)
     }
 
     /// Evaluates a batch at one exact snapshot, preserving request order.
@@ -494,7 +463,7 @@ impl<'model, Reader: RelationshipReader> Evaluator<'model, Reader> {
         }
 
         let mut resources =
-            self.reader
+            self.store
                 .list_resources(&request.tenant, &request.object_type, revision)?;
         resources.sort_by(|left, right| left.id().cmp(right.id()));
         resources.dedup();
@@ -646,7 +615,6 @@ impl<'model, Reader: RelationshipReader> Evaluator<'model, Reader> {
                 self.evaluate_named(request, resource, name, revision, depth, stack, state)
             }
             IrExpression::Condition { name, .. } => {
-                state.cost.condition_fuel = state.cost.condition_fuel.saturating_add(1);
                 let condition = self.model.conditions().get(name).ok_or_else(|| {
                     EvaluationError::new(
                         EvaluationErrorKind::InvalidRequest,
@@ -654,18 +622,10 @@ impl<'model, Reader: RelationshipReader> Evaluator<'model, Reader> {
                     )
                 })?;
                 match request.context().get(condition.field()) {
-                    Some(ContextValue::Bool(value)) if *value == condition.expected() => {
+                    Some(value) if value == condition.expected() => {
                         Ok(PartialDecision::allow(Vec::new()))
                     }
-                    Some(ContextValue::Bool(_)) => Ok(PartialDecision::deny()),
-                    Some(_) => Err(EvaluationError::new(
-                        EvaluationErrorKind::InvalidRequest,
-                        format!(
-                            "context field `{}.{}` has the wrong scalar type",
-                            condition.context(),
-                            condition.field()
-                        ),
-                    )),
+                    Some(_) => Ok(PartialDecision::deny()),
                     None => Ok(PartialDecision::indeterminate()),
                 }
             }
@@ -765,7 +725,7 @@ impl<'model, Reader: RelationshipReader> Evaluator<'model, Reader> {
         state: &mut EvaluationState,
     ) -> Result<PartialDecision, EvaluationError> {
         let mut tuples =
-            self.reader
+            self.store
                 .read_relation(request.tenant(), resource, relation, revision)?;
         tuples.sort();
         state.cost.tuples_read = state.cost.tuples_read.saturating_add(tuples.len());
@@ -824,7 +784,7 @@ impl<'model, Reader: RelationshipReader> Evaluator<'model, Reader> {
         state: &mut EvaluationState,
     ) -> Result<PartialDecision, EvaluationError> {
         let mut tuples =
-            self.reader
+            self.store
                 .read_relation(request.tenant(), resource, relation, revision)?;
         tuples.sort();
         state.cost.tuples_read = state.cost.tuples_read.saturating_add(tuples.len());
@@ -874,7 +834,6 @@ impl EvaluationState {
                 work: 0,
                 tuples_read: 0,
                 max_depth: 0,
-                condition_fuel: 0,
             },
             witness_truncated: false,
         }

@@ -5,7 +5,7 @@ sidebar_position: 4
 
 # API reference
 
-The Node SDK exports `WeaveEngine`. Rust exposes the same semantics through `weave-core` and `weave-memory`.
+The Node SDK exports `WeaveEngine`. Rust exposes the same semantics through `weave-core`.
 
 ## Constructor
 
@@ -37,11 +37,11 @@ engine.check({
   subject,
   permission,
   resource,
-  context?: [{ name, valueType: 'bool' | 'string' | 'int', value }]
+  context?: [{ name, value: boolean }]
 }, revision?): Decision
 ```
 
-`batchCheck(requests, revision?)` evaluates several requests at one coherent snapshot. `explain(request, revision?)` returns the same decision plus its bounded witness.
+`batchCheck(requests, revision?)` evaluates several requests at one coherent snapshot. Every decision includes its bounded allow witness.
 
 ```ts
 interface Decision {
@@ -54,7 +54,6 @@ interface Decision {
     work: number
     tuplesRead: number
     maxDepth: number
-    conditionFuel: number
   }
 }
 ```

@@ -22,8 +22,7 @@ if (!decision.allowed) throw new Error('Forbidden')
 ## Workspace
 
 ```text
-crates/weave-core/      Model compiler and bounded evaluator
-crates/weave-memory/    Exact-snapshot in-memory tuple store
+crates/weave-core/      Model compiler, bounded evaluator, and memory store
 packages/weave-node/    Node-API and TypeScript SDK
 tests/corpus/           Shared Rust/Node behavior cases
 docs/                   Docusaurus documentation site
@@ -58,6 +57,6 @@ Start with the [documentation](docs/content/index.md) or run the [Node example](
 
 ## Status
 
-The MVP supports typed models, nested groups, hierarchical permissions, conditions, atomic tuple mutations, `check`, `batchCheck`, `listObjects`, bounded explanations, exact revisions, and Node/Rust parity. Persistence, a network server, and distributed operation are not implemented.
+The MVP supports typed models, nested groups, hierarchical permissions, boolean conditions, atomic tuple mutations, `check`, `batchCheck`, `listObjects`, bounded witnesses, exact revisions, and Node/Rust parity. Persistence, a network server, and distributed operation are not implemented.
 
 MIT licensed.

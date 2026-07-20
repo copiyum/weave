@@ -1,10 +1,9 @@
 use std::error::Error;
 
 use weave_core::{
-    CheckRequest, EntityRef, EvaluationLimits, Evaluator, Mutation, RelationshipTuple, TenantId,
-    compile_model,
+    CheckRequest, EntityRef, EvaluationLimits, Evaluator, MemoryStore, Mutation, RelationshipTuple,
+    TenantId, compile_model,
 };
-use weave_memory::MemoryStore;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let model = compile_model(

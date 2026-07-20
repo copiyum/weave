@@ -3,10 +3,9 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use weave_core::{
-    CheckRequest, EntityRef, EvaluationLimits, Evaluator, ListObjectsRequest, Mutation,
-    RelationshipTuple, TenantId, compile_model,
+    CheckRequest, EntityRef, EvaluationLimits, Evaluator, ListObjectsRequest, MemoryStore,
+    Mutation, RelationshipTuple, TenantId, compile_model,
 };
-use weave_memory::MemoryStore;
 
 const MODEL: &str = r#"
 model benchmark_v1

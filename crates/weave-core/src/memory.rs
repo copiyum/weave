@@ -1,12 +1,12 @@
-//! Exact-snapshot in-memory relationship adapter for Project Weave.
+//! Exact-snapshot in-memory relationship storage.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::sync::{Arc, RwLock};
 
-use weave_core::{
-    AuthIr, EntityRef, InputError, Mutation, Name, ReadError, ReadErrorKind, RelationshipReader,
+use crate::{
+    AuthIr, EntityRef, EvaluationError, EvaluationErrorKind, InputError, Mutation, Name,
     RelationshipTuple, Revision, TenantId,
 };
 
@@ -106,46 +106,41 @@ impl MemoryStore {
         Ok(next_revision)
     }
 
-    fn snapshot(&self, revision: Revision) -> Result<Arc<BTreeSet<RelationshipTuple>>, ReadError> {
+    fn snapshot(
+        &self,
+        revision: Revision,
+    ) -> Result<Arc<BTreeSet<RelationshipTuple>>, EvaluationError> {
         let state = self.state.read().map_err(|_| {
-            ReadError::new(
-                ReadErrorKind::Unavailable,
+            EvaluationError::new(
+                EvaluationErrorKind::StoreUnavailable,
                 "relationship store lock is poisoned",
             )
         })?;
         state.snapshots.get(&revision).cloned().ok_or_else(|| {
-            ReadError::new(
-                ReadErrorKind::RevisionUnavailable,
+            EvaluationError::new(
+                EvaluationErrorKind::RevisionUnavailable,
                 format!("relationship revision `{revision}` is unavailable"),
             )
         })
     }
-}
 
-impl Default for MemoryStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RelationshipReader for &MemoryStore {
-    fn latest_revision(&self) -> Result<Revision, ReadError> {
+    pub(crate) fn latest_revision(&self) -> Result<Revision, EvaluationError> {
         let state = self.state.read().map_err(|_| {
-            ReadError::new(
-                ReadErrorKind::Unavailable,
+            EvaluationError::new(
+                EvaluationErrorKind::StoreUnavailable,
                 "relationship store lock is poisoned",
             )
         })?;
         Ok(state.latest)
     }
 
-    fn read_relation(
+    pub(crate) fn read_relation(
         &self,
         tenant: &TenantId,
         resource: &EntityRef,
         relation: &Name,
         revision: Revision,
-    ) -> Result<Vec<RelationshipTuple>, ReadError> {
+    ) -> Result<Vec<RelationshipTuple>, EvaluationError> {
         Ok(self
             .snapshot(revision)?
             .iter()
@@ -158,12 +153,12 @@ impl RelationshipReader for &MemoryStore {
             .collect())
     }
 
-    fn list_resources(
+    pub(crate) fn list_resources(
         &self,
         tenant: &TenantId,
         resource_type: &Name,
         revision: Revision,
-    ) -> Result<Vec<EntityRef>, ReadError> {
+    ) -> Result<Vec<EntityRef>, EvaluationError> {
         Ok(self
             .snapshot(revision)?
             .iter()
@@ -172,6 +167,12 @@ impl RelationshipReader for &MemoryStore {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect())
+    }
+}
+
+impl Default for MemoryStore {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

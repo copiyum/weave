@@ -9,5 +9,6 @@ node_modules/
 /excalidraw.log
 /SECURITY.md
 /security.md
+/.serena/
 .DS_Store
 *.log

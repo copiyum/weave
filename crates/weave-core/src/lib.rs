@@ -6,21 +6,20 @@
 mod domain;
 mod error;
 mod evaluator;
+mod memory;
 mod model;
 mod parser;
 
-pub use domain::{
-    ContextValue, EntityRef, Mutation, RelationshipTuple, RequestContext, Revision, TenantId,
-};
+pub use domain::{EntityRef, Mutation, RelationshipTuple, RequestContext, Revision, TenantId};
 pub use error::{
     EvaluationError, EvaluationErrorKind, InputError, InputErrorKind, ModelError, ModelErrorKind,
-    ReadError, ReadErrorKind,
 };
 pub use evaluator::{
     CheckRequest, Decision, EvaluationCost, EvaluationLimits, Evaluator, ListCursor,
-    ListObjectsRequest, ListPage, Outcome, RelationshipReader,
+    ListObjectsRequest, ListPage, Outcome,
 };
+pub use memory::{MemoryError, MemoryStore};
 pub use model::{
-    AuthIr, Condition, ContextField, ContextSchema, ContextValueType, EntityType, IrExpression,
-    Name, Relation, SubjectType, compile_model,
+    AuthIr, Condition, ContextSchema, EntityType, IrExpression, Name, Relation, SubjectType,
+    compile_model,
 };

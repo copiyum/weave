@@ -1,10 +1,9 @@
 use std::error::Error;
 
 use weave_core::{
-    CheckRequest, EntityRef, EvaluationLimits, Evaluator, Mutation, Outcome, RelationshipTuple,
-    TenantId, compile_model,
+    CheckRequest, EntityRef, EvaluationLimits, Evaluator, MemoryStore, Mutation, Outcome,
+    RelationshipTuple, TenantId, compile_model,
 };
-use weave_memory::MemoryStore;
 
 const MODEL: &str = r#"
 model properties_v1

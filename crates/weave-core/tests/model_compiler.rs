@@ -128,7 +128,7 @@ fn compiles_the_shared_model_with_typed_context() -> Result<(), Box<dyn Error>> 
 }
 
 #[test]
-fn rejects_boolean_condition_on_non_boolean_field() -> Result<(), Box<dyn Error>> {
+fn rejects_non_boolean_context_fields() -> Result<(), Box<dyn Error>> {
     let error = compile_model(
         "model example context request { device: string } condition trusted(request: request) = request.device == true type user",
     )

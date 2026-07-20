@@ -64,13 +64,12 @@ During the MVP, consume the workspace crates by path:
 ```toml
 [dependencies]
 weave-core = { path = "crates/weave-core" }
-weave-memory = { path = "crates/weave-memory" }
 ```
 
 Run the complete example:
 
 ```sh
-cargo run -p weave-memory --example basic
+cargo run -p weave-core --example basic
 ```
 
 ## Application lifecycle

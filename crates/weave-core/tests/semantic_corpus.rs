@@ -1,10 +1,9 @@
 use std::error::Error;
 
 use weave_core::{
-    CheckRequest, ContextValue, EntityRef, EvaluationLimits, Evaluator, Mutation, Outcome,
+    CheckRequest, EntityRef, EvaluationLimits, Evaluator, MemoryStore, Mutation, Outcome,
     RelationshipTuple, RequestContext, TenantId, compile_model,
 };
-use weave_memory::MemoryStore;
 
 const MODEL: &str = include_str!("../../../tests/corpus/workspace.model");
 const TUPLES: &str = include_str!("../../../tests/corpus/workspace.tuples");
@@ -63,8 +62,8 @@ fn shared_semantic_corpus_matches_rust_engine() -> Result<(), Box<dyn Error>> {
                 .split_once('=')
                 .ok_or("context entry is missing `=`")?;
             let value = match value {
-                "true" => ContextValue::Bool(true),
-                "false" => ContextValue::Bool(false),
+                "true" => true,
+                "false" => false,
                 other => return Err(format!("invalid boolean context value: {other}").into()),
             };
             context.insert(name, value)?;

@@ -5,20 +5,9 @@ use std::str::FromStr;
 use crate::error::{InputError, InputErrorKind};
 use crate::model::Name;
 
-/// Typed scalar value supplied with an authorization request.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ContextValue {
-    /// Boolean request attribute.
-    Bool(bool),
-    /// UTF-8 string request attribute.
-    String(String),
-    /// Signed integer request attribute.
-    Integer(i64),
-}
-
-/// Deterministic request-scoped condition inputs.
+/// Deterministic boolean request-scoped condition inputs.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RequestContext(BTreeMap<Name, ContextValue>);
+pub struct RequestContext(BTreeMap<Name, bool>);
 
 impl RequestContext {
     /// Creates an empty context.
@@ -27,19 +16,19 @@ impl RequestContext {
         Self(BTreeMap::new())
     }
 
-    /// Inserts or replaces a typed context value.
+    /// Inserts or replaces a boolean context value.
     pub fn insert(
         &mut self,
         name: impl Into<String>,
-        value: ContextValue,
-    ) -> Result<Option<ContextValue>, InputError> {
+        value: bool,
+    ) -> Result<Option<bool>, InputError> {
         Ok(self.0.insert(Name::new(name.into())?, value))
     }
 
     /// Returns a context value by validated field name.
     #[must_use]
-    pub fn get(&self, name: &Name) -> Option<&ContextValue> {
-        self.0.get(name)
+    pub fn get(&self, name: &Name) -> Option<bool> {
+        self.0.get(name).copied()
     }
 }
 

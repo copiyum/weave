@@ -10,8 +10,8 @@
     "*.node"
   ],
   "scripts": {
-    "build": "napi build --platform --release",
-    "build:debug": "napi build --platform",
+    "build": "napi build --platform --release --no-js",
+    "build:debug": "napi build --platform --no-js",
     "test": "npm run build:debug && node --test test/*.test.mjs",
     "typecheck": "tsc --noEmit"
   },
