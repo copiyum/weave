@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/weave-core", "packages/weave-node"]
-exclude = ["fuzz"]
+members = ["crates/weave-core", "crates/weave-lmdb", "packages/weave-node"]
+exclude = ["fuzz", "benchmarks/storage-bakeoff"]
 resolver = "3"
 
 [workspace.package]

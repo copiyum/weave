@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use crate::domain::{EntityRef, RelationshipTuple, RequestContext, Revision, TenantId};
 use crate::error::{EvaluationError, EvaluationErrorKind, InputError, InputErrorKind};
-use crate::memory::MemoryStore;
-use crate::model::{AuthIr, IrExpression, Name};
+use crate::model::{AuthIr, EntityType, IrExpression, Name};
+use crate::storage::{RelationshipReader, RelationshipSnapshot};
 
 /// Hard bounds applied to every embedded evaluation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -338,10 +338,10 @@ impl ListPage {
     }
 }
 
-/// Pure evaluator over one compiled model and its in-memory relationship store.
+/// Pure evaluator over one compiled model and an exact-revision relationship store.
 pub struct Evaluator<'model> {
     model: &'model AuthIr,
-    store: &'model MemoryStore,
+    store: &'model dyn RelationshipReader,
     limits: EvaluationLimits,
 }
 
@@ -350,7 +350,7 @@ impl<'model> Evaluator<'model> {
     #[must_use]
     pub const fn new(
         model: &'model AuthIr,
-        store: &'model MemoryStore,
+        store: &'model dyn RelationshipReader,
         limits: EvaluationLimits,
     ) -> Self {
         Self {
@@ -376,20 +376,29 @@ impl<'model> Evaluator<'model> {
         request: &CheckRequest,
         revision: Revision,
     ) -> Result<Decision, EvaluationError> {
+        let snapshot = self.store.snapshot(revision)?;
+        self.check_snapshot(request, snapshot.as_ref())
+    }
+
+    fn check_snapshot(
+        &self,
+        request: &CheckRequest,
+        snapshot: &dyn RelationshipSnapshot,
+    ) -> Result<Decision, EvaluationError> {
         self.validate_check(request)?;
         let mut state = EvaluationState::new(self.limits);
         let partial = self.evaluate_named(
             request,
             request.resource(),
             request.permission(),
-            revision,
+            snapshot,
             0,
             &mut BTreeSet::new(),
             &mut state,
         )?;
         Ok(Decision {
             outcome: partial.outcome,
-            revision,
+            revision: snapshot.revision(),
             witness: partial.witness,
             witness_truncated: state.witness_truncated,
             cost: state.cost,
@@ -402,9 +411,10 @@ impl<'model> Evaluator<'model> {
         requests: &[CheckRequest],
         revision: Revision,
     ) -> Result<Vec<Decision>, EvaluationError> {
+        let snapshot = self.store.snapshot(revision)?;
         requests
             .iter()
-            .map(|request| self.check(request, revision))
+            .map(|request| self.check_snapshot(request, snapshot.as_ref()))
             .collect()
     }
 
@@ -414,6 +424,7 @@ impl<'model> Evaluator<'model> {
         request: &ListObjectsRequest,
         revision: Revision,
     ) -> Result<ListPage, EvaluationError> {
+        let snapshot = self.store.snapshot(revision)?;
         if request.page_size > self.limits.max_page_size {
             return Err(EvaluationError::new(
                 EvaluationErrorKind::BudgetExceeded,
@@ -452,24 +463,37 @@ impl<'model> Evaluator<'model> {
                     format!("unknown object type `{}`", request.object_type),
                 )
             })?;
-        if !entity_type.permissions().contains_key(&request.permission) {
-            return Err(EvaluationError::new(
-                EvaluationErrorKind::InvalidRequest,
-                format!(
-                    "unknown permission `{}.{}`",
-                    request.object_type, request.permission
-                ),
-            ));
-        }
+        let expression = entity_type
+            .permissions()
+            .get(&request.permission)
+            .ok_or_else(|| {
+                EvaluationError::new(
+                    EvaluationErrorKind::InvalidRequest,
+                    format!(
+                        "unknown permission `{}.{}`",
+                        request.object_type, request.permission
+                    ),
+                )
+            })?;
 
-        let mut resources =
-            self.store
-                .list_resources(&request.tenant, &request.object_type, revision)?;
+        let indexed_relations =
+            direct_candidate_relations(expression, entity_type, &mut BTreeSet::new());
+        let indexed = match indexed_relations {
+            Some(relations) => snapshot.list_resources_by_subject(
+                &request.tenant,
+                &request.object_type,
+                &relations.into_iter().collect::<Vec<_>>(),
+                &request.subject,
+            )?,
+            None => None,
+        };
+        let mut resources = match indexed {
+            Some(resources) => resources,
+            None => snapshot.list_resources(&request.tenant, &request.object_type)?,
+        };
         resources.sort_by(|left, right| left.id().cmp(right.id()));
         resources.dedup();
 
-        // ponytail: full scanning is the correct MVP baseline; add reverse indexes only
-        // when list benchmarks show the cardinality ceiling.
         let mut allowed = Vec::new();
         for resource in resources {
             if request
@@ -486,8 +510,11 @@ impl<'model> Evaluator<'model> {
                 resource,
                 context: request.context.clone(),
             };
-            if self.check(&check, revision)?.allowed() {
+            if self.check_snapshot(&check, snapshot.as_ref())?.allowed() {
                 allowed.push(check.resource);
+                if allowed.len() > request.page_size {
+                    break;
+                }
             }
         }
 
@@ -544,7 +571,7 @@ impl<'model> Evaluator<'model> {
         request: &CheckRequest,
         resource: &EntityRef,
         name: &Name,
-        revision: Revision,
+        snapshot: &dyn RelationshipSnapshot,
         depth: usize,
         stack: &mut BTreeSet<EvaluationKey>,
         state: &mut EvaluationState,
@@ -574,13 +601,13 @@ impl<'model> Evaluator<'model> {
             return Ok(PartialDecision::deny());
         }
         let decision = if is_relation {
-            self.evaluate_relation(request, resource, name, revision, depth, stack, state)
+            self.evaluate_relation(request, resource, name, snapshot, depth, stack, state)
         } else if let Some(expression) = expression {
             self.evaluate_expression(
                 request,
                 resource,
                 expression,
-                revision,
+                snapshot,
                 depth + 1,
                 stack,
                 state,
@@ -601,7 +628,7 @@ impl<'model> Evaluator<'model> {
         request: &CheckRequest,
         resource: &EntityRef,
         expression: &IrExpression,
-        revision: Revision,
+        snapshot: &dyn RelationshipSnapshot,
         depth: usize,
         stack: &mut BTreeSet<EvaluationKey>,
         state: &mut EvaluationState,
@@ -609,10 +636,10 @@ impl<'model> Evaluator<'model> {
         state.enter(depth)?;
         match expression {
             IrExpression::Relation(name) => {
-                self.evaluate_relation(request, resource, name, revision, depth, stack, state)
+                self.evaluate_relation(request, resource, name, snapshot, depth, stack, state)
             }
             IrExpression::Permission(name) => {
-                self.evaluate_named(request, resource, name, revision, depth, stack, state)
+                self.evaluate_named(request, resource, name, snapshot, depth, stack, state)
             }
             IrExpression::Condition { name, .. } => {
                 let condition = self.model.conditions().get(name).ok_or_else(|| {
@@ -631,7 +658,7 @@ impl<'model> Evaluator<'model> {
             }
             IrExpression::TraverseRelation { relation, target }
             | IrExpression::TraversePermission { relation, target } => self.evaluate_traversal(
-                request, resource, relation, target, revision, depth, stack, state,
+                request, resource, relation, target, snapshot, depth, stack, state,
             ),
             IrExpression::Union(children) => {
                 let mut indeterminate = false;
@@ -640,7 +667,7 @@ impl<'model> Evaluator<'model> {
                         request,
                         resource,
                         child,
-                        revision,
+                        snapshot,
                         depth + 1,
                         stack,
                         state,
@@ -665,7 +692,7 @@ impl<'model> Evaluator<'model> {
                         request,
                         resource,
                         child,
-                        revision,
+                        snapshot,
                         depth + 1,
                         stack,
                         state,
@@ -687,7 +714,7 @@ impl<'model> Evaluator<'model> {
                     request,
                     resource,
                     base,
-                    revision,
+                    snapshot,
                     depth + 1,
                     stack,
                     state,
@@ -699,7 +726,7 @@ impl<'model> Evaluator<'model> {
                     request,
                     resource,
                     subtract,
-                    revision,
+                    snapshot,
                     depth + 1,
                     stack,
                     state,
@@ -719,14 +746,12 @@ impl<'model> Evaluator<'model> {
         request: &CheckRequest,
         resource: &EntityRef,
         relation: &Name,
-        revision: Revision,
+        snapshot: &dyn RelationshipSnapshot,
         depth: usize,
         stack: &mut BTreeSet<EvaluationKey>,
         state: &mut EvaluationState,
     ) -> Result<PartialDecision, EvaluationError> {
-        let mut tuples =
-            self.store
-                .read_relation(request.tenant(), resource, relation, revision)?;
+        let mut tuples = snapshot.read_relation(request.tenant(), resource, relation)?;
         tuples.sort();
         state.cost.tuples_read = state.cost.tuples_read.saturating_add(tuples.len());
 
@@ -747,7 +772,7 @@ impl<'model> Evaluator<'model> {
                     request,
                     &tuple.subject().without_relation(),
                     subject_relation,
-                    revision,
+                    snapshot,
                     depth + 1,
                     stack,
                     state,
@@ -778,14 +803,12 @@ impl<'model> Evaluator<'model> {
         resource: &EntityRef,
         relation: &Name,
         target: &Name,
-        revision: Revision,
+        snapshot: &dyn RelationshipSnapshot,
         depth: usize,
         stack: &mut BTreeSet<EvaluationKey>,
         state: &mut EvaluationState,
     ) -> Result<PartialDecision, EvaluationError> {
-        let mut tuples =
-            self.store
-                .read_relation(request.tenant(), resource, relation, revision)?;
+        let mut tuples = snapshot.read_relation(request.tenant(), resource, relation)?;
         tuples.sort();
         state.cost.tuples_read = state.cost.tuples_read.saturating_add(tuples.len());
 
@@ -798,7 +821,7 @@ impl<'model> Evaluator<'model> {
                 request,
                 tuple.subject(),
                 target,
-                revision,
+                snapshot,
                 depth + 1,
                 stack,
                 state,
@@ -818,6 +841,53 @@ struct EvaluationKey {
     resource: EntityRef,
     name: Name,
     subject: EntityRef,
+}
+
+fn direct_candidate_relations(
+    expression: &IrExpression,
+    entity_type: &EntityType,
+    visiting: &mut BTreeSet<Name>,
+) -> Option<BTreeSet<Name>> {
+    match expression {
+        IrExpression::Relation(name) => {
+            let relation = entity_type.relations().get(name)?;
+            if relation
+                .subjects()
+                .iter()
+                .any(|subject| subject.relation().is_some())
+            {
+                None
+            } else {
+                Some([name.clone()].into_iter().collect())
+            }
+        }
+        IrExpression::Permission(name) => {
+            if !visiting.insert(name.clone()) {
+                return None;
+            }
+            let result = entity_type
+                .permissions()
+                .get(name)
+                .and_then(|nested| direct_candidate_relations(nested, entity_type, visiting));
+            visiting.remove(name);
+            result
+        }
+        IrExpression::Union(children) => {
+            let mut candidates = BTreeSet::new();
+            for child in children {
+                candidates.extend(direct_candidate_relations(child, entity_type, visiting)?);
+            }
+            Some(candidates)
+        }
+        IrExpression::Intersection(children) => children
+            .iter()
+            .filter_map(|child| direct_candidate_relations(child, entity_type, visiting))
+            .min_by_key(BTreeSet::len),
+        IrExpression::Exclusion(base, _) => direct_candidate_relations(base, entity_type, visiting),
+        IrExpression::Condition { .. }
+        | IrExpression::TraverseRelation { .. }
+        | IrExpression::TraversePermission { .. } => None,
+    }
 }
 
 struct EvaluationState {

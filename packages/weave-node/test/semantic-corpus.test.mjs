@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -15,8 +17,8 @@ function dataLines(filename) {
     .filter((line) => line && !line.startsWith('#'))
 }
 
-function loadEngine() {
-  const engine = new binding.WeaveEngine(model)
+function loadEngine(storage) {
+  const engine = new binding.WeaveEngine(model, undefined, storage)
   const mutations = dataLines('workspace.tuples').map((line) => {
     const [tenant, resource, relation, subject] = line.split('|')
     return {
@@ -124,4 +126,24 @@ test('invalid inputs throw instead of granting access', () => {
       },
     ]),
   )
+})
+
+test('LMDB storage uses the same Node API', () => {
+  const path = mkdtempSync(join(tmpdir(), 'weave-node-lmdb-'))
+  const { engine, revision } = loadEngine({
+    kind: 'lmdb',
+    path,
+    mapSizeMb: 256,
+    maxReaders: 64,
+  })
+  const decision = engine.check(
+    {
+      tenant: 'acme',
+      subject: 'user:alice',
+      permission: 'view',
+      resource: 'document:report',
+    },
+    revision,
+  )
+  assert.equal(decision.outcome, 'allow')
 })

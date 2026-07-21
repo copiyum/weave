@@ -47,6 +47,19 @@ const decision = engine.check({
 })
 ```
 
+For relationships that survive restarts, select LMDB when constructing the engine:
+
+```js
+const engine = new binding.WeaveEngine(model, undefined, {
+  kind: 'lmdb',
+  path: './data/weave',
+  mapSizeMb: 262144,
+  maxReaders: 512
+})
+```
+
+Keep one `WeaveEngine` for each LMDB path in a process. Other processes may open the same path and committed revisions become visible across processes.
+
 Authorize only an explicit allow:
 
 ```js
@@ -64,6 +77,7 @@ During the MVP, consume the workspace crates by path:
 ```toml
 [dependencies]
 weave-core = { path = "crates/weave-core" }
+weave-lmdb = { path = "crates/weave-lmdb" }
 ```
 
 Run the complete example:
@@ -75,7 +89,7 @@ cargo run -p weave-core --example basic
 ## Application lifecycle
 
 1. Compile one model when the process starts.
-2. Load or create the relationship tuples needed by the application.
+2. Open one memory or LMDB relationship store for the application lifecycle.
 3. Check authorization immediately before protected business logic.
 4. Apply sharing and revocation changes with atomic mutation batches.
 5. Record decision outcome, revision, and cost—not private tuple data—in application telemetry.

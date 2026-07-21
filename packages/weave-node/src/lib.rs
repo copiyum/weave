@@ -7,6 +7,7 @@ use weave_core::{
     ListObjectsRequest, MemoryStore, Mutation, Outcome, RelationshipTuple, RequestContext,
     Revision, TenantId, compile_model,
 };
+use weave_lmdb::{LmdbOptions, LmdbStore};
 
 #[napi(object)]
 pub struct EngineLimits {
@@ -14,6 +15,14 @@ pub struct EngineLimits {
     pub max_work: Option<u32>,
     pub max_witness_tuples: Option<u32>,
     pub max_page_size: Option<u32>,
+}
+
+#[napi(object)]
+pub struct StorageOptions {
+    pub kind: String,
+    pub path: Option<String>,
+    pub map_size_mb: Option<u32>,
+    pub max_readers: Option<u32>,
 }
 
 #[napi(object)]
@@ -103,14 +112,39 @@ pub struct ListPageOutput {
 #[napi(js_name = "WeaveEngine")]
 pub struct JsWeaveEngine {
     model: AuthIr,
-    store: MemoryStore,
+    store: Store,
     limits: EvaluationLimits,
+}
+
+enum Store {
+    Memory(MemoryStore),
+    Lmdb(LmdbStore),
+}
+
+impl Store {
+    fn reader(&self) -> &dyn weave_core::RelationshipReader {
+        match self {
+            Self::Memory(store) => store,
+            Self::Lmdb(store) => store,
+        }
+    }
+
+    fn write(&self, model: &AuthIr, mutations: &[Mutation]) -> Result<Revision> {
+        match self {
+            Self::Memory(store) => store.write(model, mutations).map_err(js_error),
+            Self::Lmdb(store) => store.write(model, mutations).map_err(js_error),
+        }
+    }
 }
 
 #[napi]
 impl JsWeaveEngine {
     #[napi(constructor)]
-    pub fn new(model_source: String, limits: Option<EngineLimits>) -> Result<Self> {
+    pub fn new(
+        model_source: String,
+        limits: Option<EngineLimits>,
+        storage: Option<StorageOptions>,
+    ) -> Result<Self> {
         let model = compile_model(&model_source).map_err(js_error)?;
         let limits = match limits {
             Some(input) => limits_from_input(input)?,
@@ -118,7 +152,7 @@ impl JsWeaveEngine {
         };
         Ok(Self {
             model,
-            store: MemoryStore::new(),
+            store: store_from_input(storage)?,
             limits,
         })
     }
@@ -132,13 +166,12 @@ impl JsWeaveEngine {
         self.store
             .write(&self.model, &mutations)
             .map(|revision| revision.to_string())
-            .map_err(js_error)
     }
 
     #[napi]
     pub fn check(&self, request: CheckInput, revision: Option<String>) -> Result<DecisionOutput> {
         let request = check_from_input(request)?;
-        let evaluator = Evaluator::new(&self.model, &self.store, self.limits);
+        let evaluator = Evaluator::new(&self.model, self.store.reader(), self.limits);
         let decision = match revision {
             Some(value) => evaluator.check(&request, parse_revision(&value)?),
             None => evaluator.check_latest(&request),
@@ -157,7 +190,7 @@ impl JsWeaveEngine {
             .into_iter()
             .map(check_from_input)
             .collect::<Result<Vec<_>>>()?;
-        let evaluator = Evaluator::new(&self.model, &self.store, self.limits);
+        let evaluator = Evaluator::new(&self.model, self.store.reader(), self.limits);
         let revision = match revision {
             Some(value) => parse_revision(&value)?,
             None => evaluator.latest_revision().map_err(js_error)?,
@@ -188,7 +221,7 @@ impl JsWeaveEngine {
                 (Some(cursor), revision)
             }
             None => {
-                let evaluator = Evaluator::new(&self.model, &self.store, self.limits);
+                let evaluator = Evaluator::new(&self.model, self.store.reader(), self.limits);
                 (None, evaluator.latest_revision().map_err(js_error)?)
             }
         };
@@ -202,7 +235,7 @@ impl JsWeaveEngine {
         )
         .map_err(js_error)?
         .with_context(context);
-        let evaluator = Evaluator::new(&self.model, &self.store, self.limits);
+        let evaluator = Evaluator::new(&self.model, self.store.reader(), self.limits);
         let page = evaluator
             .list_objects(&request, revision)
             .map_err(js_error)?;
@@ -212,6 +245,55 @@ impl JsWeaveEngine {
             revision: page.revision().to_string(),
             next_cursor,
         })
+    }
+}
+
+fn store_from_input(input: Option<StorageOptions>) -> Result<Store> {
+    let Some(input) = input else {
+        return Ok(Store::Memory(MemoryStore::new()));
+    };
+    match input.kind.as_str() {
+        "memory" => Ok(Store::Memory(MemoryStore::new())),
+        "lmdb" => {
+            let path = input.path.ok_or_else(|| {
+                Error::new(
+                    Status::InvalidArg,
+                    "LMDB storage requires a path".to_owned(),
+                )
+            })?;
+            let mut options = LmdbOptions::new();
+            if let Some(map_size_mb) = input.map_size_mb {
+                if map_size_mb == 0 {
+                    return Err(Error::new(
+                        Status::InvalidArg,
+                        "mapSizeMb must be greater than zero".to_owned(),
+                    ));
+                }
+                let bytes = usize::try_from(map_size_mb)
+                    .ok()
+                    .and_then(|value| value.checked_mul(1024 * 1024))
+                    .ok_or_else(|| {
+                        Error::new(Status::InvalidArg, "mapSizeMb is too large".to_owned())
+                    })?;
+                options = options.map_size(bytes);
+            }
+            if let Some(max_readers) = input.max_readers {
+                if max_readers == 0 {
+                    return Err(Error::new(
+                        Status::InvalidArg,
+                        "maxReaders must be greater than zero".to_owned(),
+                    ));
+                }
+                options = options.max_readers(max_readers);
+            }
+            LmdbStore::open_with_options(path, options)
+                .map(Store::Lmdb)
+                .map_err(js_error)
+        }
+        other => Err(Error::new(
+            Status::InvalidArg,
+            format!("unknown storage kind `{other}`; expected `memory` or `lmdb`"),
+        )),
     }
 }
 

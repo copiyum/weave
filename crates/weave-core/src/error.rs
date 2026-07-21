@@ -180,6 +180,16 @@ impl EvaluationError {
         }
     }
 
+    /// Creates a storage failure without exposing backend-specific internals.
+    pub fn store_unavailable(message: impl Into<String>) -> Self {
+        Self::new(EvaluationErrorKind::StoreUnavailable, message)
+    }
+
+    /// Creates an error for a revision no longer retained by a backend.
+    pub fn revision_unavailable(message: impl Into<String>) -> Self {
+        Self::new(EvaluationErrorKind::RevisionUnavailable, message)
+    }
+
     /// Returns the machine-readable error category.
     #[must_use]
     pub const fn kind(&self) -> EvaluationErrorKind {

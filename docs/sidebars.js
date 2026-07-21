@@ -4,6 +4,7 @@ const sidebars = {
     'getting-started',
     'model',
     'api',
+    'storage',
     'operations',
   ],
 }

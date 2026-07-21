@@ -1,6 +1,6 @@
 # Weave
 
-Weave is a fast embedded RBAC/ReBAC engine. A deterministic Rust core compiles relationship models, stores exact in-memory snapshots, and answers authorization checks through Rust or Node.js.
+Weave is a fast embedded RBAC/ReBAC engine. A deterministic Rust core compiles relationship models and answers authorization checks through Rust or Node.js, with either ephemeral memory or durable LMDB relationships.
 
 ```text
 user:alice → group:engineering#member
@@ -23,6 +23,7 @@ if (!decision.allowed) throw new Error('Forbidden')
 
 ```text
 crates/weave-core/      Model compiler, bounded evaluator, and memory store
+crates/weave-lmdb/      Durable LMDB store and performance benchmark
 packages/weave-node/    Node-API and TypeScript SDK
 tests/corpus/           Shared Rust/Node behavior cases
 docs/                   Docusaurus documentation site
@@ -57,6 +58,6 @@ Start with the [documentation](docs/content/index.md) or run the [Node example](
 
 ## Status
 
-The MVP supports typed models, nested groups, hierarchical permissions, boolean conditions, atomic tuple mutations, `check`, `batchCheck`, `listObjects`, bounded witnesses, exact revisions, and Node/Rust parity. Persistence, a network server, and distributed operation are not implemented.
+The engine supports typed models, nested groups, hierarchical permissions, boolean conditions, atomic tuple mutations, `check`, `batchCheck`, indexed `listObjects`, bounded witnesses, exact revisions, durable LMDB storage, and Node/Rust parity. A network server, replication, and automatic history compaction are not implemented.
 
 MIT licensed.

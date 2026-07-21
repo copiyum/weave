@@ -9,6 +9,7 @@ mod evaluator;
 mod memory;
 mod model;
 mod parser;
+mod storage;
 
 pub use domain::{EntityRef, Mutation, RelationshipTuple, RequestContext, Revision, TenantId};
 pub use error::{
@@ -23,3 +24,4 @@ pub use model::{
     AuthIr, Condition, ContextSchema, EntityType, IrExpression, Name, Relation, SubjectType,
     compile_model,
 };
+pub use storage::{RelationshipReader, RelationshipSnapshot};

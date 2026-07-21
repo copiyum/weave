@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 napi = { version = "3.4", default-features = false, features = ["napi8"] }
 napi-derive = "3.3"
 weave-core = { path = "../../crates/weave-core" }
+weave-lmdb = { path = "../../crates/weave-lmdb" }
 
 [build-dependencies]
 napi-build = "2.2"

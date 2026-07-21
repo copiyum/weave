@@ -11,3 +11,10 @@ const request: CheckInput = {
 
 engine.write(mutations)
 engine.check(request)
+
+new WeaveEngine('model durable_v1\ntype user', undefined, {
+  kind: 'lmdb',
+  path: '/tmp/weave-types-only',
+  mapSizeMb: 256,
+  maxReaders: 64,
+})

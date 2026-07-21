@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::{
     AuthIr, EntityRef, EvaluationError, EvaluationErrorKind, InputError, Mutation, Name,
-    RelationshipTuple, Revision, TenantId,
+    RelationshipReader, RelationshipSnapshot, RelationshipTuple, Revision, TenantId,
 };
 
 /// Failure while validating or atomically applying in-memory mutations.
@@ -124,7 +124,7 @@ impl MemoryStore {
         })
     }
 
-    pub(crate) fn latest_revision(&self) -> Result<Revision, EvaluationError> {
+    fn latest_revision_inner(&self) -> Result<Revision, EvaluationError> {
         let state = self.state.read().map_err(|_| {
             EvaluationError::new(
                 EvaluationErrorKind::StoreUnavailable,
@@ -134,15 +134,13 @@ impl MemoryStore {
         Ok(state.latest)
     }
 
-    pub(crate) fn read_relation(
-        &self,
+    fn read_relation_at(
+        snapshot: &BTreeSet<RelationshipTuple>,
         tenant: &TenantId,
         resource: &EntityRef,
         relation: &Name,
-        revision: Revision,
     ) -> Result<Vec<RelationshipTuple>, EvaluationError> {
-        Ok(self
-            .snapshot(revision)?
+        Ok(snapshot
             .iter()
             .filter(|tuple| {
                 tuple.tenant() == tenant
@@ -153,20 +151,85 @@ impl MemoryStore {
             .collect())
     }
 
-    pub(crate) fn list_resources(
-        &self,
+    fn list_resources_at(
+        snapshot: &BTreeSet<RelationshipTuple>,
         tenant: &TenantId,
         resource_type: &Name,
-        revision: Revision,
     ) -> Result<Vec<EntityRef>, EvaluationError> {
-        Ok(self
-            .snapshot(revision)?
+        Ok(snapshot
             .iter()
             .filter(|tuple| tuple.tenant() == tenant && tuple.resource().kind() == resource_type)
             .map(|tuple| tuple.resource().clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect())
+    }
+}
+
+impl RelationshipReader for MemoryStore {
+    fn latest_revision(&self) -> Result<Revision, EvaluationError> {
+        self.latest_revision_inner()
+    }
+
+    fn snapshot(
+        &self,
+        revision: Revision,
+    ) -> Result<Box<dyn RelationshipSnapshot + '_>, EvaluationError> {
+        Ok(Box::new(MemorySnapshot {
+            revision,
+            tuples: self.snapshot(revision)?,
+        }))
+    }
+}
+
+struct MemorySnapshot {
+    revision: Revision,
+    tuples: Arc<BTreeSet<RelationshipTuple>>,
+}
+
+impl RelationshipSnapshot for MemorySnapshot {
+    fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    fn read_relation(
+        &self,
+        tenant: &TenantId,
+        resource: &EntityRef,
+        relation: &Name,
+    ) -> Result<Vec<RelationshipTuple>, EvaluationError> {
+        MemoryStore::read_relation_at(&self.tuples, tenant, resource, relation)
+    }
+
+    fn list_resources(
+        &self,
+        tenant: &TenantId,
+        resource_type: &Name,
+    ) -> Result<Vec<EntityRef>, EvaluationError> {
+        MemoryStore::list_resources_at(&self.tuples, tenant, resource_type)
+    }
+
+    fn list_resources_by_subject(
+        &self,
+        tenant: &TenantId,
+        resource_type: &Name,
+        relations: &[Name],
+        subject: &EntityRef,
+    ) -> Result<Option<Vec<EntityRef>>, EvaluationError> {
+        Ok(Some(
+            self.tuples
+                .iter()
+                .filter(|tuple| {
+                    tuple.tenant() == tenant
+                        && tuple.resource().kind() == resource_type
+                        && relations.contains(tuple.relation())
+                        && tuple.subject() == subject
+                })
+                .map(|tuple| tuple.resource().clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        ))
     }
 }
 

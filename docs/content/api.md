@@ -15,8 +15,15 @@ new WeaveEngine(model: string, limits?: {
   maxWork?: number
   maxWitnessTuples?: number
   maxPageSize?: number
+}, storage?: {
+  kind: 'memory' | 'lmdb'
+  path?: string
+  mapSizeMb?: number
+  maxReaders?: number
 })
 ```
+
+Memory remains the default. LMDB requires `path`; its optional sizing values must be positive integers.
 
 ## Mutations
 
@@ -27,7 +34,7 @@ engine.write([{
 }]): string // revision, for example r1
 ```
 
-The entire batch is validated before a new revision is published. Duplicate touches and missing deletes are no-ops.
+The entire batch is validated before a new revision is published. Duplicate touches and missing deletes are no-ops. With LMDB, forward, reverse, live, history, symbol, and revision records commit in one durable transaction.
 
 ## Check
 
@@ -71,7 +78,7 @@ engine.listObjects({
 })
 ```
 
-The first page uses the latest revision. Every subsequent cursor remains bound to its original revision, tenant, subject, permission, and object type.
+The first page uses the latest revision. Every subsequent cursor remains bound to its original revision, tenant, subject, permission, and object type. Direct-only permission expressions use LMDB's reverse index; usersets and traversal fall back to a complete resource scan.
 
 ## Outcomes
 

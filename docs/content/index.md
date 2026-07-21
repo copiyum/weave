@@ -21,6 +21,6 @@ Application request
   → deny, indeterminate, or error: reject
 ```
 
-Weave owns authorization relationships while your application owns users, resources, and authentication. The current store is in-memory and intended for a single process.
+Weave owns authorization relationships while your application owns users, resources, and authentication. Memory storage is the zero-configuration default; LMDB adds durable, multi-process storage without adding a network hop.
 
 [Get started](./getting-started) or read the [model language](./model).

@@ -5,16 +5,16 @@ sidebar_position: 5
 
 # Limits and testing
 
-## Deliberate MVP limits
+## Storage limits
 
-- Relationships live in memory and disappear on restart.
-- Every revision retains a full immutable snapshot without garbage collection.
-- `listObjects` scans resources known through tuples; there is no reverse index.
+- Memory relationships disappear on restart and retain a full immutable copy of every revision.
+- LMDB retains tuple validity history for exact revisions; automatic history compaction is not implemented.
+- Indexed `listObjects` applies to direct-only permission branches. Usersets and traversal scan known resources to preserve complete results.
 - Each allow decision carries a bounded witness rather than a full proof tree.
 - Conditions evaluate boolean equality only.
-- The engine is synchronous and designed for one application process.
+- Node methods are synchronous. Use one engine per LMDB path in each process.
 
-There is no database adapter, network server, replication, cache, WASM build, or deployment configuration yet.
+There is no network server, replication, WASM build, or deployment configuration yet.
 
 ## Verify the workspace
 
@@ -22,6 +22,7 @@ There is no database adapter, network server, replication, cache, WASM build, or
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo bench -p weave-lmdb --bench authorization
 
 cd packages/weave-node
 npm ci
