@@ -2,10 +2,15 @@
 /* eslint-disable */
 export declare class WeaveEngine {
   constructor(modelSource: string, limits?: EngineLimits | undefined | null, storage?: StorageOptions | undefined | null)
-  write(mutations: Array<MutationInput>): string
+  write(mutations: Array<MutationInput>, expectedRevision?: string | undefined | null): string
   check(request: CheckInput, revision?: string | undefined | null): DecisionOutput
   batchCheck(requests: Array<CheckInput>, revision?: string | undefined | null): Array<DecisionOutput>
   listObjects(input: ListObjectsInput): ListPageOutput
+  readRelationships(input: RelationshipFilterInput, revision: string | undefined | null, pageSize: number, after?: TupleInput | undefined | null): RelationshipPageOutput
+  deleteRelationships(input: RelationshipFilterInput, expectedRevision?: string | undefined | null): string
+  backup(path: string): void
+  pruneHistory(): string
+  storageStats(): StorageStatsOutput
 }
 export type JsWeaveEngine = WeaveEngine
 
@@ -54,6 +59,7 @@ export interface EngineLimits {
   maxWork?: number
   maxWitnessTuples?: number
   maxPageSize?: number
+  maxWriteBatch?: number
 }
 
 export interface EvaluationCostOutput {
@@ -83,11 +89,36 @@ export interface MutationInput {
   tuple: TupleInput
 }
 
+export interface RelationshipFilterInput {
+  tenant: string
+  resource?: string
+  relation?: string
+  subject?: string
+}
+
+export interface RelationshipPageOutput {
+  relationships: Array<TupleInput>
+  revision: string
+  nextCursor?: TupleInput
+}
+
 export interface StorageOptions {
   kind: string
   path?: string
   mapSizeMb?: number
   maxReaders?: number
+  maxHistoryRevisions?: number
+  restoreFrom?: string
+}
+
+export interface StorageStatsOutput {
+  latestRevision: string
+  oldestRelationshipRevision: string
+  retainedRevisions: number
+  liveTuples: number
+  mapSizeBytes: number
+  usedBytes: number
+  fileBytes: number
 }
 
 export interface TupleInput {

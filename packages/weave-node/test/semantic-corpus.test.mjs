@@ -113,18 +113,20 @@ test('batch and snapshot list use the same native engine', () => {
 
 test('invalid inputs throw instead of granting access', () => {
   const { engine } = loadEngine()
-  assert.throws(() =>
-    engine.write([
-      {
-        operation: 'touch',
-        tuple: {
-          tenant: 'acme',
-          resource: 'document:report',
-          relation: 'viewer',
-          subject: 'folder:not_a_user',
+  assert.throws(
+    () =>
+      engine.write([
+        {
+          operation: 'touch',
+          tuple: {
+            tenant: 'acme',
+            resource: 'document:report',
+            relation: 'viewer',
+            subject: 'folder:not_a_user',
+          },
         },
-      },
-    ]),
+      ]),
+    { code: 'WEAVE_INVALID_ARGUMENT' },
   )
 })
 
@@ -146,4 +148,80 @@ test('LMDB storage uses the same Node API', () => {
     revision,
   )
   assert.equal(decision.outcome, 'allow')
+})
+
+test('relationship management is revision-aware and preconditioned', () => {
+  const { engine, revision } = loadEngine()
+  assert.match(revision, /^m[0-9a-f]{64}:r\d+$/)
+
+  const filter = { tenant: 'acme' }
+  const first = engine.readRelationships(filter, revision, 1)
+  assert.equal(first.relationships.length, 1)
+  assert.ok(first.nextCursor)
+  const second = engine.readRelationships(
+    filter,
+    revision,
+    10,
+    first.nextCursor,
+  )
+  assert.ok(second.relationships.length > 0)
+
+  const latest = engine.write(
+    [
+      {
+        operation: 'touch',
+        tuple: {
+          tenant: 'acme',
+          resource: 'document:temporary',
+          relation: 'viewer',
+          subject: 'user:alice',
+        },
+      },
+    ],
+    revision,
+  )
+  assert.throws(
+    () => engine.write([], revision),
+    { code: 'WEAVE_REVISION_CONFLICT' },
+  )
+  const deleted = engine.deleteRelationships(
+    { tenant: 'acme', resource: 'document:temporary' },
+    latest,
+  )
+  assert.deepEqual(
+    engine.readRelationships(
+      { tenant: 'acme', resource: 'document:temporary' },
+      deleted,
+      10,
+    ).relationships,
+    [],
+  )
+})
+
+test('LMDB backup restores exact authorization revisions', () => {
+  const root = mkdtempSync(join(tmpdir(), 'weave-node-backup-'))
+  const source = join(root, 'source')
+  const backup = join(root, 'weave.backup')
+  const restoredPath = join(root, 'restored')
+  const { engine, revision } = loadEngine({ kind: 'lmdb', path: source })
+  engine.backup(backup)
+
+  const restored = new binding.WeaveEngine(model, undefined, {
+    kind: 'lmdb',
+    path: restoredPath,
+    restoreFrom: backup,
+  })
+  assert.equal(
+    restored.check(
+      {
+        tenant: 'acme',
+        subject: 'user:alice',
+        permission: 'view',
+        resource: 'document:report',
+      },
+      revision,
+    ).outcome,
+    'allow',
+  )
+  assert.equal(restored.storageStats().latestRevision, revision)
 })

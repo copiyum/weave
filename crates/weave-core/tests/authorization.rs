@@ -55,7 +55,7 @@ fn evaluates_nested_subject_sets_traversal_exclusion_and_batch() -> Result<(), B
     let model = compile_model(MODEL)?;
     let tenant = TenantId::new("acme")?;
     let alice = entity("user", "alice")?;
-    let store = MemoryStore::new();
+    let store = MemoryStore::new(&model);
     let mutations = vec![
         Mutation::Touch(tuple(&tenant, "group", "eng", "member", alice.clone())?),
         Mutation::Touch(tuple(
@@ -110,7 +110,7 @@ fn list_cursor_remains_on_its_original_snapshot() -> Result<(), Box<dyn Error>> 
     let model = compile_model(MODEL)?;
     let tenant = TenantId::new("acme")?;
     let alice = entity("user", "alice")?;
-    let store = MemoryStore::new();
+    let store = MemoryStore::new(&model);
     let first = tuple(&tenant, "document", "a", "viewer", alice.clone())?;
     let second = tuple(&tenant, "document", "b", "viewer", alice.clone())?;
     let revision = store.write(
@@ -155,7 +155,7 @@ fn list_cursor_remains_on_its_original_snapshot() -> Result<(), Box<dyn Error>> 
 fn recursive_subject_sets_terminate_without_a_grant() -> Result<(), Box<dyn Error>> {
     let model = compile_model(MODEL)?;
     let tenant = TenantId::new("acme")?;
-    let store = MemoryStore::new();
+    let store = MemoryStore::new(&model);
     let mutations = [
         Mutation::Touch(tuple(
             &tenant,
@@ -199,7 +199,7 @@ fn zero_witness_budget_truncates_without_changing_the_decision() -> Result<(), B
     let model = compile_model(MODEL)?;
     let tenant = TenantId::new("acme")?;
     let alice = entity("user", "alice")?;
-    let store = MemoryStore::new();
+    let store = MemoryStore::new(&model);
     let relationship = tuple(&tenant, "document", "report", "viewer", alice.clone())?;
     let revision = store.write(&model, &[Mutation::Touch(relationship)])?;
     let limits = EvaluationLimits {
@@ -229,7 +229,7 @@ fn invalid_mutation_batch_is_atomic() -> Result<(), Box<dyn Error>> {
         "viewer",
         entity("group", "eng")?,
     )?;
-    let store = MemoryStore::new();
+    let store = MemoryStore::new(&model);
 
     let error = store
         .write(&model, &[Mutation::Touch(valid), Mutation::Touch(invalid)])
@@ -252,7 +252,7 @@ fn conditions_allow_deny_and_fail_closed_on_missing_context() -> Result<(), Box<
     let model = compile_model(MODEL)?;
     let tenant = TenantId::new("acme")?;
     let alice = entity("user", "alice")?;
-    let store = MemoryStore::new();
+    let store = MemoryStore::new(&model);
     let relationship = tuple(&tenant, "document", "report", "viewer", alice.clone())?;
     let revision = store.write(&model, &[Mutation::Touch(relationship)])?;
     let evaluator = Evaluator::new(&model, &store, EvaluationLimits::default());
@@ -276,5 +276,78 @@ fn conditions_allow_deny_and_fail_closed_on_missing_context() -> Result<(), Box<
     allowed_context.insert("device_trusted", true)?;
     let allowed = evaluator.check(&base.with_context(allowed_context), revision)?;
     assert_eq!(allowed.outcome(), Outcome::Allow);
+    Ok(())
+}
+
+#[test]
+fn list_rejects_permissions_without_an_indexable_relationship() -> Result<(), Box<dyn Error>> {
+    let model = compile_model(
+        r#"
+model context_only_v1
+context request { trusted: bool }
+condition trusted(request: request) = request.trusted == true
+type user
+type document { permission view = trusted(request) }
+"#,
+    )?;
+    let store = MemoryStore::new(&model);
+    let mut context = RequestContext::new();
+    context.insert("trusted", true)?;
+    let request = ListObjectsRequest::new(
+        TenantId::new("acme")?,
+        entity("user", "alice")?,
+        "view",
+        "document",
+        10,
+        None,
+    )?
+    .with_context(context);
+    let evaluator = Evaluator::new(&model, &store, EvaluationLimits::default());
+    let error = evaluator
+        .list_objects(&request, evaluator.latest_revision()?)
+        .err()
+        .ok_or("context-only list unexpectedly scanned all objects")?;
+    assert_eq!(error.kind(), EvaluationErrorKind::UnindexedList);
+    Ok(())
+}
+
+#[test]
+fn list_candidate_expansion_respects_the_work_budget() -> Result<(), Box<dyn Error>> {
+    let model = compile_model(
+        r#"
+model bounded_list_v1
+type user
+type document {
+  relation viewer: user
+  permission view = viewer
+}
+"#,
+    )?;
+    let tenant = TenantId::new("acme")?;
+    let alice = entity("user", "alice")?;
+    let store = MemoryStore::new(&model);
+    let mutations = (0..3)
+        .map(|index| {
+            tuple(
+                &tenant,
+                "document",
+                &format!("doc-{index}"),
+                "viewer",
+                alice.clone(),
+            )
+            .map(Mutation::Touch)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let revision = store.write(&model, &mutations)?;
+    let request = ListObjectsRequest::new(tenant, alice, "view", "document", 10, None)?;
+    let limits = EvaluationLimits {
+        max_work: 2,
+        ..EvaluationLimits::default()
+    };
+    let error = Evaluator::new(&model, &store, limits)
+        .list_objects(&request, revision)
+        .err()
+        .ok_or("candidate expansion unexpectedly ignored the work budget")?;
+    assert_eq!(error.kind(), EvaluationErrorKind::BudgetExceeded);
     Ok(())
 }

@@ -5,6 +5,75 @@ use std::str::FromStr;
 use crate::error::{InputError, InputErrorKind};
 use crate::model::Name;
 
+/// Stable identity of one canonical, immutable authorization model.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ModelId([u8; 32]);
+
+impl ModelId {
+    /// Reconstructs an identifier stored by a durable backend.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the binary identifier used by durable backends.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Display for ModelId {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("m")?;
+        for byte in self.0 {
+            write!(formatter, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for ModelId {
+    type Err = InputError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let hex = value.strip_prefix('m').ok_or_else(|| {
+            InputError::new(
+                InputErrorKind::InvalidRevision,
+                "model ID must start with `m`",
+            )
+        })?;
+        if hex.len() != 64 {
+            return Err(InputError::new(
+                InputErrorKind::InvalidRevision,
+                "model ID must contain 64 lowercase hexadecimal characters",
+            ));
+        }
+        let mut bytes = [0_u8; 32];
+        for (index, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+            let high = hex_digit(pair[0]).ok_or_else(invalid_model_id)?;
+            let low = hex_digit(pair[1]).ok_or_else(invalid_model_id)?;
+            bytes[index] = (high << 4) | low;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn invalid_model_id() -> InputError {
+    InputError::new(
+        InputErrorKind::InvalidRevision,
+        "model ID must contain 64 lowercase hexadecimal characters",
+    )
+}
+
 /// Deterministic boolean request-scoped condition inputs.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RequestContext(BTreeMap<Name, bool>);
@@ -153,6 +222,90 @@ pub struct RelationshipTuple {
     subject: EntityRef,
 }
 
+/// Tenant-scoped relationship query and deletion filter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelationshipFilter {
+    tenant: TenantId,
+    resource: Option<EntityRef>,
+    relation: Option<Name>,
+    subject: Option<EntityRef>,
+}
+
+impl RelationshipFilter {
+    /// Creates a filter scoped to one tenant.
+    #[must_use]
+    pub const fn new(tenant: TenantId) -> Self {
+        Self {
+            tenant,
+            resource: None,
+            relation: None,
+            subject: None,
+        }
+    }
+
+    /// Restricts the filter to one concrete resource.
+    #[must_use]
+    pub fn with_resource(mut self, resource: EntityRef) -> Self {
+        self.resource = Some(resource);
+        self
+    }
+
+    /// Restricts the filter to one stored relation.
+    pub fn with_relation(mut self, relation: impl Into<String>) -> Result<Self, InputError> {
+        self.relation = Some(Name::new(relation.into())?);
+        Ok(self)
+    }
+
+    /// Restricts the filter to one subject or subject set.
+    #[must_use]
+    pub fn with_subject(mut self, subject: EntityRef) -> Self {
+        self.subject = Some(subject);
+        self
+    }
+
+    /// Returns the tenant boundary.
+    #[must_use]
+    pub const fn tenant(&self) -> &TenantId {
+        &self.tenant
+    }
+
+    /// Returns the optional exact resource.
+    #[must_use]
+    pub const fn resource(&self) -> Option<&EntityRef> {
+        self.resource.as_ref()
+    }
+
+    /// Returns the optional exact relation.
+    #[must_use]
+    pub const fn relation(&self) -> Option<&Name> {
+        self.relation.as_ref()
+    }
+
+    /// Returns the optional exact subject.
+    #[must_use]
+    pub const fn subject(&self) -> Option<&EntityRef> {
+        self.subject.as_ref()
+    }
+
+    /// Returns whether one tuple satisfies every supplied field.
+    #[must_use]
+    pub fn matches(&self, tuple: &RelationshipTuple) -> bool {
+        tuple.tenant() == &self.tenant
+            && self
+                .resource
+                .as_ref()
+                .is_none_or(|resource| tuple.resource() == resource)
+            && self
+                .relation
+                .as_ref()
+                .is_none_or(|relation| tuple.relation() == relation)
+            && self
+                .subject
+                .as_ref()
+                .is_none_or(|subject| tuple.subject() == subject)
+    }
+}
+
 impl RelationshipTuple {
     /// Creates a tuple after validating its structural fields.
     pub fn new(
@@ -242,15 +395,68 @@ impl FromStr for Revision {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let number = value.strip_prefix('r').ok_or_else(|| {
-            InputError::new(InputErrorKind::InvalidName, "revision must start with `r`")
+            InputError::new(
+                InputErrorKind::InvalidRevision,
+                "revision must start with `r`",
+            )
         })?;
         let revision = number.parse::<u64>().map_err(|_| {
             InputError::new(
-                InputErrorKind::InvalidName,
+                InputErrorKind::InvalidRevision,
                 "revision must contain an unsigned integer after `r`",
             )
         })?;
         Ok(Self(revision))
+    }
+}
+
+/// Exact authorization state: one immutable model and relationship snapshot.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct AuthorizationRevision {
+    model: ModelId,
+    relationships: Revision,
+}
+
+impl AuthorizationRevision {
+    /// Creates an exact authorization revision.
+    #[must_use]
+    pub const fn new(model: ModelId, relationships: Revision) -> Self {
+        Self {
+            model,
+            relationships,
+        }
+    }
+
+    /// Returns the immutable model identity.
+    #[must_use]
+    pub const fn model(self) -> ModelId {
+        self.model
+    }
+
+    /// Returns the relationship snapshot identity.
+    #[must_use]
+    pub const fn relationships(self) -> Revision {
+        self.relationships
+    }
+}
+
+impl Display for AuthorizationRevision {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}:{}", self.model, self.relationships)
+    }
+}
+
+impl FromStr for AuthorizationRevision {
+    type Err = InputError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (model, relationships) = value.split_once(':').ok_or_else(|| {
+            InputError::new(
+                InputErrorKind::InvalidRevision,
+                "authorization revision must contain `:`",
+            )
+        })?;
+        Ok(Self::new(model.parse()?, relationships.parse()?))
     }
 }
 

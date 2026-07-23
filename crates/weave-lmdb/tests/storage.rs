@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use weave_core::{
-    CheckRequest, EntityRef, EvaluationError, EvaluationLimits, Evaluator, InputErrorKind,
-    ListObjectsRequest, MemoryStore, Mutation, Name, Outcome, RelationshipReader,
-    RelationshipSnapshot, RelationshipTuple, Revision, TenantId, compile_model,
+    AuthIr, AuthorizationRevision, CheckRequest, EntityRef, EvaluationError, EvaluationLimits,
+    Evaluator, InputErrorKind, ListObjectsRequest, MemoryStore, Mutation, Name, Outcome,
+    RelationshipFilter, RelationshipReader, RelationshipSnapshot, RelationshipTuple, Revision,
+    TenantId, compile_model,
 };
 use weave_lmdb::{LmdbError, LmdbOptions, LmdbStore};
 
@@ -51,7 +52,7 @@ fn tuple(
 
 fn decision(
     store: &LmdbStore,
-    revision: Revision,
+    revision: AuthorizationRevision,
     resource_id: &str,
 ) -> Result<Outcome, Box<dyn Error>> {
     let model = compile_model(MODEL)?;
@@ -66,6 +67,10 @@ fn decision(
         .outcome())
 }
 
+fn auth(model: &AuthIr, revision: Revision) -> AuthorizationRevision {
+    AuthorizationRevision::new(model.id(), revision)
+}
+
 #[test]
 fn preserves_exact_revisions_across_delete_retouch_and_reopen() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
@@ -78,15 +83,14 @@ fn preserves_exact_revisions_across_delete_retouch_and_reopen() -> Result<(), Bo
         "viewer",
         entity("user", "alice")?,
     )?;
-
     let revisions = {
-        let store = LmdbStore::open(directory.path())?;
+        let store = LmdbStore::open(directory.path(), &model)?;
         let r1 = store.write(&model, &[Mutation::Touch(relationship.clone())])?;
         let r2 = store.write(&model, &[Mutation::Delete(relationship.clone())])?;
         let r3 = store.write(&model, &[Mutation::Touch(relationship)])?;
         store.sync()?;
         assert_eq!(
-            decision(&store, Revision::INITIAL, "report")?,
+            decision(&store, auth(&model, Revision::INITIAL), "report")?,
             Outcome::Deny
         );
         assert_eq!(decision(&store, r1, "report")?, Outcome::Allow);
@@ -95,11 +99,62 @@ fn preserves_exact_revisions_across_delete_retouch_and_reopen() -> Result<(), Bo
         [r1, r2, r3]
     };
 
-    let reopened = LmdbStore::open(directory.path())?;
+    let reopened = LmdbStore::open(directory.path(), &model)?;
     assert_eq!(reopened.latest_revision()?, revisions[2]);
     assert_eq!(decision(&reopened, revisions[0], "report")?, Outcome::Allow);
     assert_eq!(decision(&reopened, revisions[1], "report")?, Outcome::Deny);
     assert_eq!(decision(&reopened, revisions[2], "report")?, Outcome::Allow);
+    Ok(())
+}
+
+#[test]
+fn model_activation_preserves_old_pairs_and_rejects_forged_pairs() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let old_model = compile_model(MODEL)?;
+    let new_model = compile_model(&MODEL.replace("durable_v1", "durable_v2"))?;
+    let tenant = TenantId::new("acme")?;
+    let relationship = tuple(
+        &tenant,
+        "document",
+        "report",
+        "viewer",
+        entity("user", "alice")?,
+    )?;
+    let old_revision = {
+        let store = LmdbStore::open(directory.path(), &old_model)?;
+        store.write(&old_model, &[Mutation::Touch(relationship)])?
+    };
+
+    let store = LmdbStore::open(directory.path(), &new_model)?;
+    let new_revision = store.latest_revision()?;
+    assert_ne!(old_revision.model(), new_revision.model());
+    assert_eq!(
+        new_revision.relationships(),
+        Revision::from_u64(old_revision.relationships().as_u64() + 1)
+    );
+    assert_eq!(decision(&store, old_revision, "report")?, Outcome::Allow);
+    let request = CheckRequest::new(
+        tenant,
+        entity("user", "alice")?,
+        "view",
+        entity("document", "report")?,
+    )?;
+    assert_eq!(
+        Evaluator::new(&new_model, &store, EvaluationLimits::default())
+            .check(&request, new_revision)?
+            .outcome(),
+        Outcome::Allow
+    );
+    assert!(matches!(
+        store.write(&old_model, &[]),
+        Err(LmdbError::ModelMismatch)
+    ));
+    let forged = AuthorizationRevision::new(old_model.id(), new_revision.relationships());
+    let error = store
+        .snapshot(forged)
+        .err()
+        .ok_or("forged model/data pair was accepted")?;
+    assert_eq!(error.kind(), weave_core::EvaluationErrorKind::ModelMismatch);
     Ok(())
 }
 
@@ -110,7 +165,7 @@ fn evaluates_nested_groups_traversal_exclusions_and_batch_from_one_snapshot()
     let model = compile_model(MODEL)?;
     let tenant = TenantId::new("acme")?;
     let alice = entity("user", "alice")?;
-    let store = LmdbStore::open(directory.path())?;
+    let store = LmdbStore::open(directory.path(), &model)?;
     let revision = store.write(
         &model,
         &[
@@ -167,8 +222,8 @@ fn memory_and_lmdb_have_exact_revision_conformance() -> Result<(), Box<dyn Error
     let model = compile_model(MODEL)?;
     let tenant = TenantId::new("acme")?;
     let alice = entity("user", "alice")?;
-    let memory = MemoryStore::new();
-    let lmdb = LmdbStore::open(directory.path())?;
+    let memory = MemoryStore::new(&model);
+    let lmdb = LmdbStore::open(directory.path(), &model)?;
     let membership = tuple(&tenant, "group", "eng", "member", alice.clone())?;
     let viewer = tuple(
         &tenant,
@@ -197,7 +252,10 @@ fn memory_and_lmdb_have_exact_revision_conformance() -> Result<(), Box<dyn Error
         "view",
         entity("document", "report")?,
     )?;
-    for revision in [Revision::INITIAL].into_iter().chain(revisions) {
+    for revision in [auth(&model, Revision::INITIAL)]
+        .into_iter()
+        .chain(revisions)
+    {
         let memory_decision = Evaluator::new(&model, &memory, EvaluationLimits::default())
             .check(&request, revision)?;
         let lmdb_decision =
@@ -236,7 +294,7 @@ fn invalid_batch_and_no_op_batch_do_not_publish_a_revision() -> Result<(), Box<d
         "viewer",
         entity("group", "eng")?,
     )?;
-    let store = LmdbStore::open(directory.path())?;
+    let store = LmdbStore::open(directory.path(), &model)?;
 
     let error = store
         .write(
@@ -250,10 +308,10 @@ fn invalid_batch_and_no_op_batch_do_not_publish_a_revision() -> Result<(), Box<d
         }
         other => return Err(format!("unexpected error: {other}").into()),
     }
-    assert_eq!(store.latest_revision()?, Revision::INITIAL);
+    assert_eq!(store.latest_revision()?, auth(&model, Revision::INITIAL));
     assert_eq!(
         store.write(&model, &[Mutation::Delete(valid)])?,
-        Revision::INITIAL
+        auth(&model, Revision::INITIAL)
     );
     Ok(())
 }
@@ -264,13 +322,69 @@ fn supports_maximum_length_unicode_ids_without_large_lmdb_keys() -> Result<(), B
     let model = compile_model(MODEL)?;
     let tenant = TenantId::new("租户".repeat(64))?;
     let id = "🦀".repeat(512);
-    let store = LmdbStore::open(directory.path())?;
+    let store = LmdbStore::open(directory.path(), &model)?;
     let relationship = tuple(&tenant, "document", &id, "viewer", entity("user", &id)?)?;
     let revision = store.write(&model, &[Mutation::Touch(relationship)])?;
     let snapshot = store.snapshot(revision)?;
-    let rows = snapshot.read_relation(&tenant, &entity("document", &id)?, &Name::new("viewer")?)?;
+    let rows =
+        snapshot.read_relation(&tenant, &entity("document", &id)?, &Name::new("viewer")?, 2)?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].subject().id(), id);
+    Ok(())
+}
+
+#[test]
+fn relation_fanout_is_bounded_by_the_work_budget() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let model = compile_model(MODEL)?;
+    let tenant = TenantId::new("acme")?;
+    let store = LmdbStore::open(directory.path(), &model)?;
+    let mutations = ["alice", "bob", "carol"]
+        .into_iter()
+        .map(|subject| {
+            tuple(
+                &tenant,
+                "document",
+                "report",
+                "viewer",
+                entity("user", subject)?,
+            )
+            .map(Mutation::Touch)
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    let revision = store.write(&model, &mutations)?;
+    let snapshot = store.snapshot(revision)?;
+    assert_eq!(
+        snapshot
+            .read_relation(
+                &tenant,
+                &entity("document", "report")?,
+                &Name::new("viewer")?,
+                2,
+            )?
+            .len(),
+        2
+    );
+    drop(snapshot);
+
+    let limits = EvaluationLimits {
+        max_work: 4,
+        ..EvaluationLimits::default()
+    };
+    let request = CheckRequest::new(
+        tenant,
+        entity("user", "nobody")?,
+        "view",
+        entity("document", "report")?,
+    )?;
+    let error = Evaluator::new(&model, &store, limits)
+        .check(&request, revision)
+        .err()
+        .ok_or("relation fanout unexpectedly ignored the work budget")?;
+    assert_eq!(
+        error.kind(),
+        weave_core::EvaluationErrorKind::BudgetExceeded
+    );
     Ok(())
 }
 
@@ -282,6 +396,7 @@ fn readers_and_writer_share_consistent_snapshots() -> Result<(), Box<dyn Error>>
     let alice = entity("user", "alice")?;
     let store = Arc::new(LmdbStore::open_with_options(
         directory.path(),
+        &model,
         LmdbOptions::new().map_size(256 << 20).max_readers(64),
     )?);
     let first = tuple(&tenant, "document", "doc-0", "viewer", alice.clone())?;
@@ -334,13 +449,150 @@ fn readers_and_writer_share_consistent_snapshots() -> Result<(), Box<dyn Error>>
 #[test]
 fn rejects_invalid_environment_options() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
+    let model = compile_model(MODEL)?;
     assert!(matches!(
-        LmdbStore::open_with_options(directory.path(), LmdbOptions::new().map_size(0)),
+        LmdbStore::open_with_options(directory.path(), &model, LmdbOptions::new().map_size(0)),
         Err(LmdbError::InvalidOption(_))
     ));
     assert!(matches!(
-        LmdbStore::open_with_options(directory.path(), LmdbOptions::new().max_readers(0)),
+        LmdbStore::open_with_options(directory.path(), &model, LmdbOptions::new().max_readers(0)),
         Err(LmdbError::InvalidOption(_))
+    ));
+    assert!(matches!(
+        LmdbStore::open_with_options(
+            directory.path(),
+            &model,
+            LmdbOptions::new().max_history_revisions(0),
+        ),
+        Err(LmdbError::InvalidOption(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn retention_prunes_only_unavailable_history() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let model = compile_model(MODEL)?;
+    let tenant = TenantId::new("acme")?;
+    let relationship = tuple(
+        &tenant,
+        "document",
+        "report",
+        "viewer",
+        entity("user", "alice")?,
+    )?;
+    let retained_relationship = tuple(
+        &tenant,
+        "document",
+        "retained",
+        "viewer",
+        entity("user", "alice")?,
+    )?;
+    let store = LmdbStore::open_with_options(
+        directory.path(),
+        &model,
+        LmdbOptions::new().max_history_revisions(3),
+    )?;
+    let r1 = store.write(&model, &[Mutation::Touch(relationship.clone())])?;
+    let r2 = store.write(&model, &[Mutation::Delete(relationship.clone())])?;
+    let r3 = store.write(&model, &[Mutation::Touch(retained_relationship.clone())])?;
+    let r4 = store.write(&model, &[Mutation::Delete(retained_relationship)])?;
+
+    assert_eq!(
+        store.stats()?.oldest_relationship_revision,
+        Revision::from_u64(2)
+    );
+    let pruned = store
+        .snapshot(r1)
+        .err()
+        .ok_or("pruned revision remained readable")?;
+    assert_eq!(
+        pruned.kind(),
+        weave_core::EvaluationErrorKind::RevisionUnavailable
+    );
+    assert_eq!(decision(&store, r2, "report")?, Outcome::Deny);
+    assert_eq!(decision(&store, r3, "report")?, Outcome::Deny);
+    assert_eq!(decision(&store, r4, "report")?, Outcome::Deny);
+    assert_eq!(store.prune_history()?, Revision::from_u64(2));
+    let reinserted = store.write(&model, &[Mutation::Touch(relationship)])?;
+    assert_eq!(decision(&store, reinserted, "report")?, Outcome::Allow);
+    Ok(())
+}
+
+#[test]
+fn reader_pinned_before_symbol_gc_keeps_its_exact_snapshot() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let model = compile_model(MODEL)?;
+    let tenant = TenantId::new("acme")?;
+    let old = tuple(
+        &tenant,
+        "document",
+        "reused",
+        "viewer",
+        entity("user", "alice")?,
+    )?;
+    let store = LmdbStore::open_with_options(
+        directory.path(),
+        &model,
+        LmdbOptions::new().max_history_revisions(2),
+    )?;
+    let r1 = store.write(&model, &[Mutation::Touch(old.clone())])?;
+    let pinned = store.snapshot(r1)?;
+
+    store.write(&model, &[Mutation::Delete(old.clone())])?;
+    store.write(
+        &model,
+        &[Mutation::Touch(tuple(
+            &tenant,
+            "document",
+            "other",
+            "viewer",
+            entity("user", "alice")?,
+        )?)],
+    )?;
+    let current = store.write(&model, &[Mutation::Touch(old)])?;
+
+    let rows = pinned.read_relation(
+        &tenant,
+        &entity("document", "reused")?,
+        &Name::new("viewer")?,
+        2,
+    )?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].resource().id(), "reused");
+    drop(pinned);
+    assert_eq!(decision(&store, current, "reused")?, Outcome::Allow);
+    Ok(())
+}
+
+#[test]
+fn compact_backup_restores_exact_revisions() -> Result<(), Box<dyn Error>> {
+    let source = TempDir::new()?;
+    let destination = TempDir::new()?;
+    let restore_path = destination.path().join("restored");
+    let backup_path = destination.path().join("weave.backup");
+    let model = compile_model(MODEL)?;
+    let tenant = TenantId::new("acme")?;
+    let relationship = tuple(
+        &tenant,
+        "document",
+        "report",
+        "viewer",
+        entity("user", "alice")?,
+    )?;
+    let store = LmdbStore::open(source.path(), &model)?;
+    let allow = store.write(&model, &[Mutation::Touch(relationship.clone())])?;
+    let deny = store.write(&model, &[Mutation::Delete(relationship)])?;
+    store.backup(&backup_path)?;
+
+    let restored = LmdbStore::restore(&backup_path, &restore_path, &model, LmdbOptions::new())?;
+    assert_eq!(restored.latest_revision()?, deny);
+    assert_eq!(decision(&restored, allow, "report")?, Outcome::Allow);
+    assert_eq!(decision(&restored, deny, "report")?, Outcome::Deny);
+    assert_eq!(restored.stats()?.live_tuples, 0);
+    assert!(matches!(
+        LmdbStore::restore(&backup_path, &restore_path, &model, LmdbOptions::new(),),
+        Err(LmdbError::RestoreTargetNotEmpty)
     ));
     Ok(())
 }
@@ -351,8 +603,11 @@ fn map_full_write_is_atomic_and_the_store_remains_usable() -> Result<(), Box<dyn
     let model = compile_model(MODEL)?;
     let tenant = TenantId::new("acme")?;
     let alice = entity("user", "alice")?;
-    let store =
-        LmdbStore::open_with_options(directory.path(), LmdbOptions::new().map_size(1 << 20))?;
+    let store = LmdbStore::open_with_options(
+        directory.path(),
+        &model,
+        LmdbOptions::new().map_size(1 << 20),
+    )?;
     let oversized = (0..10_000)
         .map(|index| {
             tuple(
@@ -372,14 +627,14 @@ fn map_full_write_is_atomic_and_the_store_remains_usable() -> Result<(), Box<dyn
             heed::MdbError::MapFull
         )))
     ));
-    assert_eq!(store.latest_revision()?, Revision::INITIAL);
+    assert_eq!(store.latest_revision()?, auth(&model, Revision::INITIAL));
     let revision = store.write(
         &model,
         &[Mutation::Touch(tuple(
             &tenant, "document", "small", "viewer", alice,
         )?)],
     )?;
-    assert_eq!(revision, Revision::from_u64(1));
+    assert_eq!(revision.relationships(), Revision::from_u64(1));
     assert_eq!(decision(&store, revision, "small")?, Outcome::Allow);
     Ok(())
 }
@@ -387,14 +642,15 @@ fn map_full_write_is_atomic_and_the_store_remains_usable() -> Result<(), Box<dyn
 #[test]
 fn separate_handles_observe_new_commits() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
-    let store = LmdbStore::open(directory.path())?;
+    let model = compile_model(MODEL)?;
+    let store = LmdbStore::open(directory.path(), &model)?;
     let status = Command::new(std::env::current_exe()?)
         .args(["--ignored", "--exact", "external_writer_helper"])
         .env("WEAVE_LMDB_EXTERNAL_PATH", directory.path())
         .status()?;
     assert!(status.success());
 
-    let revision = Revision::from_u64(1);
+    let revision = auth(&model, Revision::from_u64(1));
     assert_eq!(store.latest_revision()?, revision);
     assert_eq!(decision(&store, revision, "shared")?, Outcome::Allow);
     Ok(())
@@ -413,7 +669,7 @@ type document {
     let directory = TempDir::new()?;
     let model = compile_model(DIRECT_MODEL)?;
     let tenant = TenantId::new("acme")?;
-    let inner = LmdbStore::open(directory.path())?;
+    let inner = LmdbStore::open(directory.path(), &model)?;
     let mut mutations = Vec::new();
     for index in 0..1_000 {
         mutations.push(Mutation::Touch(tuple(
@@ -446,24 +702,96 @@ type document {
         .list_objects(&request, revision)?;
     assert_eq!(page.objects().len(), 1);
     assert_eq!(page.objects()[0].id(), "target");
-    assert_eq!(store.full_scans.load(Ordering::Relaxed), 0);
     assert_eq!(store.reverse_reads.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
+fn list_objects_indexes_nested_groups_exclusions_and_recursive_traversal()
+-> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let model = compile_model(MODEL)?;
+    let tenant = TenantId::new("acme")?;
+    let alice = entity("user", "alice")?;
+    let inner = LmdbStore::open(directory.path(), &model)?;
+    let revision = inner.write(
+        &model,
+        &[
+            Mutation::Touch(tuple(&tenant, "group", "inner", "member", alice.clone())?),
+            Mutation::Touch(tuple(
+                &tenant,
+                "group",
+                "outer",
+                "member",
+                EntityRef::subject_set("group", "inner", "member")?,
+            )?),
+            Mutation::Touch(tuple(
+                &tenant,
+                "folder",
+                "root",
+                "viewer",
+                EntityRef::subject_set("group", "outer", "member")?,
+            )?),
+            Mutation::Touch(tuple(
+                &tenant,
+                "folder",
+                "child",
+                "parent",
+                entity("folder", "root")?,
+            )?),
+            Mutation::Touch(tuple(
+                &tenant,
+                "document",
+                "report",
+                "parent",
+                entity("folder", "child")?,
+            )?),
+            Mutation::Touch(tuple(
+                &tenant,
+                "document",
+                "secret",
+                "viewer",
+                alice.clone(),
+            )?),
+            Mutation::Touch(tuple(
+                &tenant,
+                "document",
+                "secret",
+                "blocked",
+                alice.clone(),
+            )?),
+        ],
+    )?;
+    let store = CountingStore::new(inner);
+    let request = ListObjectsRequest::new(tenant, alice, "view", "document", 10, None)?;
+
+    let page = Evaluator::new(&model, &store, EvaluationLimits::default())
+        .list_objects(&request, revision)?;
+    assert_eq!(
+        page.objects().iter().map(EntityRef::id).collect::<Vec<_>>(),
+        ["report"]
+    );
+    assert!(store.reverse_reads.load(Ordering::Relaxed) > 1);
     Ok(())
 }
 
 #[test]
 fn crash_after_commit_reopens_the_complete_revision() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
+    let model = compile_model(MODEL)?;
     let status = Command::new(std::env::current_exe()?)
         .args(["--ignored", "--exact", "crash_writer_helper"])
         .env("WEAVE_LMDB_CRASH_PATH", directory.path())
         .status()?;
     assert!(!status.success());
 
-    let store = LmdbStore::open(directory.path())?;
-    assert_eq!(store.latest_revision()?, Revision::from_u64(1));
+    let store = LmdbStore::open(directory.path(), &model)?;
     assert_eq!(
-        decision(&store, Revision::from_u64(1), "committed")?,
+        store.latest_revision()?,
+        auth(&model, Revision::from_u64(1))
+    );
+    assert_eq!(
+        decision(&store, auth(&model, Revision::from_u64(1)), "committed")?,
         Outcome::Allow
     );
     Ok(())
@@ -472,10 +800,11 @@ fn crash_after_commit_reopens_the_complete_revision() -> Result<(), Box<dyn Erro
 #[test]
 fn kill_during_commit_recovers_atomically() -> Result<(), Box<dyn Error>> {
     const EXPECTED: usize = 25_000;
+    let model = compile_model(MODEL)?;
     for attempt in 0..3 {
         let directory = TempDir::new()?;
         {
-            let store = LmdbStore::open(directory.path())?;
+            let store = LmdbStore::open(directory.path(), &model)?;
             store.sync()?;
         }
         let ready = directory.path().join(format!("ready-{attempt}"));
@@ -497,18 +826,24 @@ fn kill_during_commit_recovers_atomically() -> Result<(), Box<dyn Error>> {
         let status = child.wait()?;
         assert!(!status.success());
 
-        let store = LmdbStore::open(directory.path())?;
+        let store = LmdbStore::open(directory.path(), &model)?;
         let latest = store.latest_revision()?;
-        assert!(latest == Revision::INITIAL || latest == Revision::from_u64(1));
+        assert!(
+            latest.relationships() == Revision::INITIAL
+                || latest.relationships() == Revision::from_u64(1)
+        );
         let snapshot = store.snapshot(latest)?;
-        let resources =
-            snapshot.list_resources(&TenantId::new("acme")?, &Name::new("document")?)?;
-        let expected = if latest == Revision::INITIAL {
+        let relationships = snapshot.read_relationships(
+            &RelationshipFilter::new(TenantId::new("acme")?),
+            None,
+            EXPECTED + 1,
+        )?;
+        let expected = if latest.relationships() == Revision::INITIAL {
             0
         } else {
             EXPECTED
         };
-        assert_eq!(resources.len(), expected);
+        assert_eq!(relationships.len(), expected);
     }
     Ok(())
 }
@@ -519,7 +854,7 @@ fn crash_writer_helper() -> Result<(), Box<dyn Error>> {
     let path = std::env::var_os("WEAVE_LMDB_CRASH_PATH").ok_or("missing crash path")?;
     let model = compile_model(MODEL)?;
     let tenant = TenantId::new("acme")?;
-    let store = LmdbStore::open(path)?;
+    let store = LmdbStore::open(path, &model)?;
     store.write(
         &model,
         &[Mutation::Touch(tuple(
@@ -539,7 +874,7 @@ fn external_writer_helper() -> Result<(), Box<dyn Error>> {
     let path = std::env::var_os("WEAVE_LMDB_EXTERNAL_PATH").ok_or("missing external path")?;
     let model = compile_model(MODEL)?;
     let tenant = TenantId::new("acme")?;
-    let store = LmdbStore::open(path)?;
+    let store = LmdbStore::open(path, &model)?;
     store.write(
         &model,
         &[Mutation::Touch(tuple(
@@ -556,20 +891,12 @@ fn external_writer_helper() -> Result<(), Box<dyn Error>> {
 #[test]
 #[ignore = "subprocess helper for kill-during-commit recovery"]
 fn kill_writer_helper() -> Result<(), Box<dyn Error>> {
-    const DIRECT_MODEL: &str = r#"
-model crash_v1
-type user
-type document {
-  relation viewer: user
-  permission view = viewer
-}
-"#;
     let path = std::env::var_os("WEAVE_LMDB_KILL_PATH").ok_or("missing kill path")?;
     let ready = std::env::var_os("WEAVE_LMDB_READY_PATH").ok_or("missing ready path")?;
-    let model = compile_model(DIRECT_MODEL)?;
+    let model = compile_model(MODEL)?;
     let tenant = TenantId::new("acme")?;
     let subject = entity("user", "alice")?;
-    let store = LmdbStore::open(path)?;
+    let store = LmdbStore::open(path, &model)?;
     let mutations = (0..25_000)
         .map(|index| {
             tuple(
@@ -590,7 +917,6 @@ type document {
 
 struct CountingStore {
     inner: LmdbStore,
-    full_scans: AtomicUsize,
     reverse_reads: AtomicUsize,
 }
 
@@ -598,24 +924,22 @@ impl CountingStore {
     fn new(inner: LmdbStore) -> Self {
         Self {
             inner,
-            full_scans: AtomicUsize::new(0),
             reverse_reads: AtomicUsize::new(0),
         }
     }
 }
 
 impl RelationshipReader for CountingStore {
-    fn latest_revision(&self) -> Result<Revision, EvaluationError> {
+    fn latest_revision(&self) -> Result<AuthorizationRevision, EvaluationError> {
         self.inner.latest_revision()
     }
 
     fn snapshot(
         &self,
-        revision: Revision,
+        revision: AuthorizationRevision,
     ) -> Result<Box<dyn RelationshipSnapshot + '_>, EvaluationError> {
         Ok(Box::new(CountingSnapshot {
             inner: self.inner.snapshot(revision)?,
-            full_scans: &self.full_scans,
             reverse_reads: &self.reverse_reads,
         }))
     }
@@ -623,12 +947,11 @@ impl RelationshipReader for CountingStore {
 
 struct CountingSnapshot<'a> {
     inner: Box<dyn RelationshipSnapshot + 'a>,
-    full_scans: &'a AtomicUsize,
     reverse_reads: &'a AtomicUsize,
 }
 
 impl RelationshipSnapshot for CountingSnapshot<'_> {
-    fn revision(&self) -> Revision {
+    fn revision(&self) -> AuthorizationRevision {
         self.inner.revision()
     }
 
@@ -637,17 +960,9 @@ impl RelationshipSnapshot for CountingSnapshot<'_> {
         tenant: &TenantId,
         resource: &EntityRef,
         relation: &Name,
+        limit: usize,
     ) -> Result<Vec<RelationshipTuple>, EvaluationError> {
-        self.inner.read_relation(tenant, resource, relation)
-    }
-
-    fn list_resources(
-        &self,
-        tenant: &TenantId,
-        resource_type: &Name,
-    ) -> Result<Vec<EntityRef>, EvaluationError> {
-        self.full_scans.fetch_add(1, Ordering::Relaxed);
-        self.inner.list_resources(tenant, resource_type)
+        self.inner.read_relation(tenant, resource, relation, limit)
     }
 
     fn list_resources_by_subject(
@@ -656,9 +971,19 @@ impl RelationshipSnapshot for CountingSnapshot<'_> {
         resource_type: &Name,
         relations: &[Name],
         subject: &EntityRef,
+        limit: usize,
     ) -> Result<Option<Vec<EntityRef>>, EvaluationError> {
         self.reverse_reads.fetch_add(1, Ordering::Relaxed);
         self.inner
-            .list_resources_by_subject(tenant, resource_type, relations, subject)
+            .list_resources_by_subject(tenant, resource_type, relations, subject, limit)
+    }
+
+    fn read_relationships(
+        &self,
+        filter: &RelationshipFilter,
+        after: Option<&RelationshipTuple>,
+        limit: usize,
+    ) -> Result<Vec<RelationshipTuple>, EvaluationError> {
+        self.inner.read_relationships(filter, after, limit)
     }
 }

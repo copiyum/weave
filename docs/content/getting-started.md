@@ -54,7 +54,8 @@ const engine = new binding.WeaveEngine(model, undefined, {
   kind: 'lmdb',
   path: './data/weave',
   mapSizeMb: 262144,
-  maxReaders: 512
+  maxReaders: 512,
+  maxHistoryRevisions: 10000
 })
 ```
 
@@ -94,4 +95,4 @@ cargo run -p weave-core --example basic
 4. Apply sharing and revocation changes with atomic mutation batches.
 5. Record decision outcome, revision, and cost—not private tuple data—in application telemetry.
 
-The MVP store is not persistent. Restarting the process clears relationships, and separate processes do not share state.
+Memory storage is ephemeral. LMDB persists relationships, exact retained revisions, and model activation history across restarts and processes.

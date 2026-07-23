@@ -27,7 +27,7 @@ fn data_lines(value: &str) -> impl Iterator<Item = &str> {
 #[test]
 fn shared_semantic_corpus_matches_rust_engine() -> Result<(), Box<dyn Error>> {
     let model = compile_model(MODEL)?;
-    let store = MemoryStore::new();
+    let store = MemoryStore::new(&model);
     let mutations = data_lines(TUPLES)
         .map(|line| -> Result<Mutation, Box<dyn Error>> {
             let fields: Vec<_> = line.split('|').collect();

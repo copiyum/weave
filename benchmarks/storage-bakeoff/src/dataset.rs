@@ -183,13 +183,6 @@ pub fn reverse_prefix(subject_kind: u8, subject_id: u64, subject_relation: u8) -
     key
 }
 
-pub fn resource_prefix(resource_kind: u8) -> [u8; 5] {
-    let mut key = [0; 5];
-    key[0..4].copy_from_slice(&TENANT.to_be_bytes());
-    key[4] = resource_kind;
-    key
-}
-
 pub fn upper_bound(prefix: &[u8]) -> Vec<u8> {
     let mut upper = prefix.to_vec();
     for byte in upper.iter_mut().rev() {
@@ -236,17 +229,6 @@ pub fn decode_reverse(key: &[u8], deleted: u64, revision: Revision) -> Result<Op
         subject_id: read_u64(&key[5..13])?,
         subject_relation: key[13],
     }))
-}
-
-pub fn decode_resource(key: &[u8], deleted: u64, revision: Revision) -> Result<Option<(u8, u64)>> {
-    if key.len() != 21 {
-        return Err(anyhow!("invalid resource key length {}", key.len()));
-    }
-    let created = read_u64(&key[13..21])?;
-    if created > revision.as_u64() || deleted <= revision.as_u64() {
-        return Ok(None);
-    }
-    Ok(Some((key[4], read_u64(&key[5..13])?)))
 }
 
 pub fn record_to_tuple(record: Record) -> Result<RelationshipTuple> {

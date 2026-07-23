@@ -19,7 +19,7 @@ type document {
     let tenant = TenantId::new("acme")?;
     let alice = EntityRef::new("user", "alice")?;
     let report = EntityRef::new("document", "report")?;
-    let store = MemoryStore::new();
+    let store = MemoryStore::new(&model);
     let revision = store.write(
         &model,
         &[Mutation::Touch(RelationshipTuple::new(

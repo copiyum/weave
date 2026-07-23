@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let tenant = TenantId::new("acme")?;
     let alice = EntityRef::new("user", "alice")?;
     let bob = EntityRef::new("user", "bob")?;
-    let store = Arc::new(LmdbStore::open(directory.path())?);
+    let store = Arc::new(LmdbStore::open(directory.path(), &model)?);
     let mutations = (0..tuple_count)
         .map(|index| {
             RelationshipTuple::new(
@@ -130,7 +130,7 @@ fn concurrent_checks(
     model: Arc<weave_core::AuthIr>,
     store: Arc<LmdbStore>,
     request: CheckRequest,
-    revision: weave_core::Revision,
+    revision: weave_core::AuthorizationRevision,
     readers: usize,
     operations: usize,
 ) -> Result<(Vec<u64>, std::time::Duration), Box<dyn Error>> {

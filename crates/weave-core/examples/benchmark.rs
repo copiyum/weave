@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let model = compile_model(MODEL)?;
     let tenant = TenantId::new("benchmark")?;
     let alice = entity("user", "alice")?;
-    let store = MemoryStore::new();
+    let store = MemoryStore::new(&model);
 
     let (mutations, request) = match profile.as_str() {
         "direct" => (

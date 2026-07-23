@@ -7,12 +7,12 @@ sidebar_position: 5
 
 ## Storage limits
 
-- Memory relationships disappear on restart and retain a full immutable copy of every revision.
-- LMDB retains tuple validity history for exact revisions; automatic history compaction is not implemented.
-- Indexed `listObjects` applies to direct-only permission branches. Usersets and traversal scan known resources to preserve complete results.
+- Memory relationships disappear on restart and retain a full immutable, indexed copy of every revision.
+- LMDB automatically retains a bounded revision window and reclaims expired tuple history and symbols.
+- `listObjects` uses reverse indexes for direct grants, nested usersets, exclusions, and recursive traversal. Unindexable context-only grants fail explicitly.
 - Each allow decision carries a bounded witness rather than a full proof tree.
 - Conditions evaluate boolean equality only.
-- Node methods are synchronous. Use one engine per LMDB path in each process.
+- Node methods are synchronous. Large imports and exports should use bounded write and read pages.
 
 There is no network server, replication, WASM build, or deployment configuration yet.
 
@@ -30,7 +30,7 @@ npm test
 npm run typecheck
 ```
 
-Rust and Node run the same cases from `tests/corpus`. Property tests cover mutation ordering, duplicate writes, deterministic decisions, and immutable snapshots.
+Rust and Node run the same cases from `tests/corpus`. Tests cover mutation ordering, exact model/data pairs, optimistic conflicts, indexed recursive listing, retention, backup/restore, crash recovery, and immutable snapshots.
 
 ## Fuzz the model parser
 

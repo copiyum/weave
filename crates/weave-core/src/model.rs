@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 
-use crate::domain::RelationshipTuple;
+use crate::domain::{ModelId, RelationshipTuple};
 use crate::error::{InputError, InputErrorKind};
 use crate::error::{ModelError, ModelErrorKind};
 use crate::parser::{
@@ -180,6 +180,7 @@ impl EntityType {
 /// Canonical, typed authorization intermediate representation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthIr {
+    id: ModelId,
     name: Name,
     contexts: BTreeMap<Name, ContextSchema>,
     conditions: BTreeMap<Name, Condition>,
@@ -187,6 +188,11 @@ pub struct AuthIr {
 }
 
 impl AuthIr {
+    /// Returns the stable identity of this canonical model.
+    #[must_use]
+    pub const fn id(&self) -> ModelId {
+        self.id
+    }
     /// Returns the model name.
     #[must_use]
     pub const fn name(&self) -> &Name {
@@ -307,6 +313,15 @@ fn valid_name(value: &str) -> bool {
 
 /// Parses, type-checks, and canonicalizes one authorization model.
 pub fn compile_model(source: &str) -> Result<AuthIr, ModelError> {
+    if source.len() > crate::MAX_MODEL_SOURCE_BYTES {
+        return Err(ModelError::semantic(
+            ModelErrorKind::ModelTooLarge,
+            format!(
+                "model source exceeds {} bytes",
+                crate::MAX_MODEL_SOURCE_BYTES
+            ),
+        ));
+    }
     compile(crate::parser::parse(source)?)
 }
 
@@ -321,6 +336,16 @@ fn compile(parsed: ParsedModel) -> Result<AuthIr, ModelError> {
     let contexts = collect_contexts(contexts)?;
     let conditions = collect_conditions(conditions, &contexts)?;
     let raw_types = collect_types(parsed_types)?;
+    let definition_count = raw_types
+        .values()
+        .map(|entity_type| entity_type.relations.len() + entity_type.permissions.len())
+        .sum::<usize>();
+    if raw_types.len() > 256 || definition_count > 4_096 {
+        return Err(ModelError::semantic(
+            ModelErrorKind::ModelTooLarge,
+            "model exceeds 256 types or 4096 relation and permission definitions",
+        ));
+    }
     validate_subject_types(&raw_types)?;
 
     let mut types = BTreeMap::new();
@@ -353,12 +378,15 @@ fn compile(parsed: ParsedModel) -> Result<AuthIr, ModelError> {
 
     validate_stratification(&types)?;
 
-    Ok(AuthIr {
+    let mut model = AuthIr {
+        id: ModelId::from_bytes([0; 32]),
         name: model_name,
         contexts,
         conditions,
         types,
-    })
+    };
+    model.id = ModelId::from_bytes(*blake3::hash(model.canonical_text().as_bytes()).as_bytes());
+    Ok(model)
 }
 
 fn collect_contexts(

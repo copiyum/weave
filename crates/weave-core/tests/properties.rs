@@ -61,8 +61,8 @@ fn mutation_order_and_duplicates_do_not_change_decisions() -> Result<(), Box<dyn
         reversed_with_duplicates.reverse();
         reversed_with_duplicates.extend(selected.clone());
 
-        let first = MemoryStore::new();
-        let second = MemoryStore::new();
+        let first = MemoryStore::new(&model);
+        let second = MemoryStore::new(&model);
         let first_revision = first.write(&model, &selected)?;
         let second_revision = second.write(&model, &reversed_with_duplicates)?;
         let first_evaluator = Evaluator::new(&model, &first, EvaluationLimits::default());
@@ -94,7 +94,7 @@ fn snapshots_are_immutable_across_all_write_sequences() -> Result<(), Box<dyn Er
     let request = CheckRequest::new(tenant.clone(), user("alice")?, "view", document("report")?)?;
 
     for relation in ["viewer", "editor"] {
-        let store = MemoryStore::new();
+        let store = MemoryStore::new(&model);
         let relationship = tuple(&tenant, "report", relation, "alice")?;
         let allow_revision = store.write(&model, &[Mutation::Touch(relationship.clone())])?;
         let deny_revision = store.write(&model, &[Mutation::Delete(relationship)])?;

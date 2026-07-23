@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use hdrhistogram::Histogram;
 use weave_core::{
-    AuthIr, CheckRequest, EntityRef, EvaluationLimits, Evaluator, Name, Revision, TenantId,
-    compile_model,
+    AuthIr, AuthorizationRevision, CheckRequest, EntityRef, EvaluationLimits, Evaluator, Name,
+    Revision, TenantId, compile_model,
 };
 
 use crate::backend::BenchStore;
@@ -85,7 +85,7 @@ pub fn run_checks<B: BenchStore>(
         Some(thread::spawn(move || {
             let mut revision = backend
                 .latest_revision()
-                .map(|value| value.as_u64() + 1)
+                .map(|value| value.relationships().as_u64() + 1)
                 .unwrap_or(2);
             let mut batch = 0_u64;
             while !stop.load(Ordering::Acquire) {
@@ -128,13 +128,14 @@ pub fn run_checks<B: BenchStore>(
                 let mut state = (thread_index as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
                 let mut operations = 0_u64;
                 let mut errors = 0_u64;
+                let revision = auth_revision(&model, 1);
                 barrier.wait();
                 let deadline = Instant::now() + duration;
                 while Instant::now() < deadline {
                     state = xorshift(state);
                     let case = &cases[state as usize % cases.len()];
                     let started = Instant::now();
-                    let result = evaluator.check(&case.request, Revision::from_u64(1));
+                    let result = evaluator.check(&case.request, revision);
                     let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     histogram.record(nanos.min(60_000_000_000))?;
                     operations += 1;
@@ -210,11 +211,12 @@ pub fn run_batch<B: BenchStore>(
                 let mut histogram = latency_histogram()?;
                 let mut operations = 0_u64;
                 let mut errors = 0_u64;
+                let revision = auth_revision(&model, 1);
                 barrier.wait();
                 let deadline = Instant::now() + duration;
                 while Instant::now() < deadline {
                     let started = Instant::now();
-                    match evaluator.batch_check(&requests, Revision::from_u64(1)) {
+                    match evaluator.batch_check(&requests, revision) {
                         Ok(decisions) if decisions.len() == requests.len() => {}
                         _ => errors += u64::try_from(requests.len()).unwrap_or(0),
                     }
@@ -326,6 +328,8 @@ pub fn run_indexed_list<B: BenchStore>(
 pub fn conformance<B: BenchStore>(backend: &B) -> Result<ConformanceResult> {
     let model = model()?;
     let evaluator = Evaluator::new(&model, backend, evaluation_limits());
+    let r1 = auth_revision(&model, 1);
+    let r2 = auth_revision(&model, 2);
     let mut checks = 0;
     for scenario in [
         Scenario::Direct,
@@ -341,7 +345,7 @@ pub fn conformance<B: BenchStore>(backend: &B) -> Result<ConformanceResult> {
             .into_iter()
             .next()
             .context("missing conformance request")?;
-        let decision = evaluator.check(&case.request, Revision::from_u64(1))?;
+        let decision = evaluator.check(&case.request, r1)?;
         if decision.allowed() != case.allowed {
             return Ok(ConformanceResult {
                 backend: B::NAME.to_owned(),
@@ -358,15 +362,9 @@ pub fn conformance<B: BenchStore>(backend: &B) -> Result<ConformanceResult> {
     backend.apply(&[(old, 1)], &[(replacement, 2)], 2)?;
     let old_request = check(USER, old.subject_id, DOCUMENT, old.resource_id)?;
     let new_request = check(USER, 999, DOCUMENT, old.resource_id)?;
-    if !evaluator
-        .check(&old_request, Revision::from_u64(1))?
-        .allowed()
-        || evaluator
-            .check(&old_request, Revision::from_u64(2))?
-            .allowed()
-        || !evaluator
-            .check(&new_request, Revision::from_u64(2))?
-            .allowed()
+    if !evaluator.check(&old_request, r1)?.allowed()
+        || evaluator.check(&old_request, r2)?.allowed()
+        || !evaluator.check(&new_request, r2)?.allowed()
     {
         return Ok(ConformanceResult {
             backend: B::NAME.to_owned(),
@@ -377,7 +375,7 @@ pub fn conformance<B: BenchStore>(backend: &B) -> Result<ConformanceResult> {
     }
     checks += 3;
     if evaluator
-        .check(&new_request, Revision::from_u64(999))
+        .check(&new_request, auth_revision(&model, 999))
         .is_ok()
     {
         return Ok(ConformanceResult {
@@ -404,7 +402,7 @@ pub fn cold_first_check<B: BenchStore>(backend: &B) -> Result<Duration> {
         .context("missing cold check")?;
     let evaluator = Evaluator::new(&model, backend, evaluation_limits());
     let started = Instant::now();
-    let decision = evaluator.check(&case.request, Revision::from_u64(1))?;
+    let decision = evaluator.check(&case.request, auth_revision(&model, 1))?;
     if !decision.allowed() {
         return Err(anyhow!("cold probe returned deny"));
     }
@@ -424,6 +422,7 @@ fn indexed_list<B: BenchStore>(
     let viewer = Name::new("viewer")?;
     let member = Name::new("member")?;
     let revision = Revision::from_u64(1);
+    let authorization_revision = AuthorizationRevision::new(model.id(), revision);
     let mut candidates = BTreeSet::new();
     for tuple in backend.reverse_relation(&tenant, &user, &document, &viewer, revision)? {
         candidates.insert(tuple.resource().clone());
@@ -440,7 +439,7 @@ fn indexed_list<B: BenchStore>(
     let mut allowed = 0;
     for resource in candidates {
         let request = CheckRequest::new(tenant.clone(), user.clone(), "view", resource)?;
-        if evaluator.check(&request, revision)?.allowed() {
+        if evaluator.check(&request, authorization_revision)?.allowed() {
             allowed += 1;
             if allowed == limit {
                 break;
@@ -546,7 +545,12 @@ const fn evaluation_limits() -> EvaluationLimits {
         max_work: 100_000,
         max_witness_tuples: 256,
         max_page_size: 1_000,
+        max_write_batch: 100_000,
     }
+}
+
+fn auth_revision(model: &AuthIr, revision: u64) -> AuthorizationRevision {
+    AuthorizationRevision::new(model.id(), Revision::from_u64(revision))
 }
 
 fn latency_histogram() -> Result<Histogram<u64>> {

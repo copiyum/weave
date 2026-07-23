@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -8,15 +7,15 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use weave_core::{
-    EntityRef, EvaluationError, Name, RelationshipReader, RelationshipSnapshot, RelationshipTuple,
-    Revision, TenantId,
+    AuthorizationRevision, EntityRef, EvaluationError, ModelId, Name, RelationshipFilter,
+    RelationshipReader, RelationshipSnapshot, RelationshipTuple, Revision, TenantId,
 };
 
-use super::{BenchStore, database_error, validate_revision};
+use super::{BenchStore, database_error, unsupported_relationship_read, validate_revision};
 use crate::dataset::{
-    LIVE, Record, decode_forward, decode_resource, decode_reverse, forward_key, forward_prefix,
-    kind_tag, record_at, record_to_tuple, relation_tag, resource_key, resource_prefix, reverse_key,
-    reverse_prefix, spine_records, upper_bound,
+    LIVE, Record, decode_forward, decode_reverse, forward_key, forward_prefix, kind_tag, record_at,
+    record_to_tuple, relation_tag, resource_key, reverse_key, reverse_prefix, spine_records,
+    upper_bound,
 };
 
 pub struct SqliteStore {
@@ -24,6 +23,7 @@ pub struct SqliteStore {
     latest: AtomicU64,
     pool: Mutex<Vec<Connection>>,
     connection_count: AtomicUsize,
+    model: ModelId,
 }
 
 impl SqliteStore {
@@ -160,15 +160,18 @@ impl SqliteStore {
 }
 
 impl RelationshipReader for SqliteStore {
-    fn latest_revision(&self) -> Result<Revision, EvaluationError> {
-        Ok(Revision::from_u64(self.latest.load(Ordering::Acquire)))
+    fn latest_revision(&self) -> Result<AuthorizationRevision, EvaluationError> {
+        Ok(AuthorizationRevision::new(
+            self.model,
+            Revision::from_u64(self.latest.load(Ordering::Acquire)),
+        ))
     }
 
     fn snapshot(
         &self,
-        revision: Revision,
+        revision: AuthorizationRevision,
     ) -> Result<Box<dyn RelationshipSnapshot + '_>, EvaluationError> {
-        validate_revision(self.latest.load(Ordering::Acquire), revision)?;
+        validate_revision(self.latest.load(Ordering::Acquire), self.model, revision)?;
         Ok(Box::new(SqliteSnapshot {
             store: self,
             revision,
@@ -178,11 +181,11 @@ impl RelationshipReader for SqliteStore {
 
 struct SqliteSnapshot<'a> {
     store: &'a SqliteStore,
-    revision: Revision,
+    revision: AuthorizationRevision,
 }
 
 impl RelationshipSnapshot for SqliteSnapshot<'_> {
-    fn revision(&self) -> Revision {
+    fn revision(&self) -> AuthorizationRevision {
         self.revision
     }
 
@@ -191,6 +194,7 @@ impl RelationshipSnapshot for SqliteSnapshot<'_> {
         tenant: &TenantId,
         resource: &EntityRef,
         relation: &Name,
+        limit: usize,
     ) -> Result<Vec<RelationshipTuple>, EvaluationError> {
         if tenant.as_str() != "t1" {
             return Ok(Vec::new());
@@ -198,44 +202,24 @@ impl RelationshipSnapshot for SqliteSnapshot<'_> {
         let kind = kind_tag(resource.kind().as_str()).map_err(database_error)?;
         let id = resource.id().parse().map_err(database_error)?;
         let relation = relation_tag(relation.as_str()).map_err(database_error)?;
-        self.store
-            .query_forward(&forward_prefix(kind, id, relation), self.revision)
-            .map_err(database_error)
+        let mut tuples = self
+            .store
+            .query_forward(
+                &forward_prefix(kind, id, relation),
+                self.revision.relationships(),
+            )
+            .map_err(database_error)?;
+        tuples.truncate(limit);
+        Ok(tuples)
     }
 
-    fn list_resources(
+    fn read_relationships(
         &self,
-        tenant: &TenantId,
-        resource_type: &Name,
-    ) -> Result<Vec<EntityRef>, EvaluationError> {
-        if tenant.as_str() != "t1" {
-            return Ok(Vec::new());
-        }
-        let kind = kind_tag(resource_type.as_str()).map_err(database_error)?;
-        self.store
-            .with_connection(|connection| {
-                let prefix = resource_prefix(kind);
-                let upper = upper_bound(&prefix);
-                let mut statement = connection.prepare_cached(
-                    "SELECT k, deleted FROM resources WHERE k >= ?1 AND k < ?2 ORDER BY k",
-                )?;
-                let mut rows = statement.query(params![prefix, upper])?;
-                let mut ids = BTreeSet::new();
-                while let Some(row) = rows.next()? {
-                    let key: Vec<u8> = row.get(0)?;
-                    let deleted: Vec<u8> = row.get(1)?;
-                    let deleted = u64::from_be_bytes(deleted.as_slice().try_into()?);
-                    if let Some((_, id)) = decode_resource(&key, deleted, self.revision)? {
-                        ids.insert(id);
-                    }
-                }
-                ids.into_iter()
-                    .map(|id| {
-                        EntityRef::new(resource_type.as_str(), id.to_string()).map_err(Into::into)
-                    })
-                    .collect()
-            })
-            .map_err(database_error)
+        _filter: &RelationshipFilter,
+        _after: Option<&RelationshipTuple>,
+        _limit: usize,
+    ) -> Result<Vec<RelationshipTuple>, EvaluationError> {
+        Err(unsupported_relationship_read())
     }
 }
 
@@ -243,6 +227,7 @@ impl BenchStore for SqliteStore {
     const NAME: &'static str = "SQLite";
 
     fn create(path: &Path, _maximum_records: u64) -> Result<Self> {
+        let model = crate::workload::model()?.id();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -267,6 +252,7 @@ impl BenchStore for SqliteStore {
             latest: AtomicU64::new(latest),
             pool: Mutex::new(vec![connection]),
             connection_count: AtomicUsize::new(1),
+            model,
         })
     }
 
@@ -380,7 +366,12 @@ impl BenchStore for SqliteStore {
         relation: &Name,
         revision: Revision,
     ) -> Result<Vec<RelationshipTuple>, EvaluationError> {
-        validate_revision(self.latest.load(Ordering::Acquire), revision)?;
+        let authorization_revision = AuthorizationRevision::new(self.model, revision);
+        validate_revision(
+            self.latest.load(Ordering::Acquire),
+            self.model,
+            authorization_revision,
+        )?;
         if tenant.as_str() != "t1" {
             return Ok(Vec::new());
         }

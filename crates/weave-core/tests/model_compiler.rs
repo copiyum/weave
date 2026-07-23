@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use weave_core::{IrExpression, ModelErrorKind, compile_model};
+use weave_core::{AuthorizationRevision, IrExpression, ModelErrorKind, Revision, compile_model};
 
 const MODEL: &str = r#"
 model workspace_v1
@@ -58,6 +58,23 @@ fn canonicalizes_commutative_expressions() -> Result<(), Box<dyn Error>> {
     )?;
 
     assert_eq!(first.canonical_text(), second.canonical_text());
+    Ok(())
+}
+
+#[test]
+fn model_and_authorization_ids_are_stable_and_parseable() -> Result<(), Box<dyn Error>> {
+    let first = compile_model(MODEL)?;
+    let second = compile_model(MODEL)?;
+    assert_eq!(first.id(), second.id());
+
+    let changed = compile_model(&MODEL.replace("workspace_v1", "workspace_v2"))?;
+    assert_ne!(first.id(), changed.id());
+
+    let revision = AuthorizationRevision::new(first.id(), Revision::from_u64(42));
+    assert_eq!(
+        revision.to_string().parse::<AuthorizationRevision>()?,
+        revision
+    );
     Ok(())
 }
 
@@ -136,5 +153,15 @@ fn rejects_non_boolean_context_fields() -> Result<(), Box<dyn Error>> {
     .ok_or("invalid condition unexpectedly compiled")?;
 
     assert_eq!(error.kind(), ModelErrorKind::InvalidCondition);
+    Ok(())
+}
+
+#[test]
+fn rejects_models_above_the_source_limit() -> Result<(), Box<dyn Error>> {
+    let source = "x".repeat(weave_core::MAX_MODEL_SOURCE_BYTES + 1);
+    let error = compile_model(&source)
+        .err()
+        .ok_or("oversized model unexpectedly compiled")?;
+    assert_eq!(error.kind(), ModelErrorKind::ModelTooLarge);
     Ok(())
 }

@@ -58,6 +58,6 @@ Start with the [documentation](docs/content/index.md) or run the [Node example](
 
 ## Status
 
-The engine supports typed models, nested groups, hierarchical permissions, boolean conditions, atomic tuple mutations, `check`, `batchCheck`, indexed `listObjects`, bounded witnesses, exact revisions, durable LMDB storage, and Node/Rust parity. A network server, replication, and automatic history compaction are not implemented.
+The engine supports typed immutable models, nested groups, hierarchical permissions, boolean conditions, preconditioned tuple mutations, relationship pagination and filtered deletion, `check`, `batchCheck`, recursively indexed `listObjects`, bounded witnesses, exact model-plus-data revisions, bounded LMDB history, compact backup/restore, and Node/Rust parity. A network server and replication are not implemented.
 
 MIT licensed.

@@ -26,6 +26,8 @@ pub enum ModelErrorKind {
     UnknownCondition,
     /// A condition uses an unsupported or mismatched context field type.
     InvalidCondition,
+    /// The source or compiled definition graph exceeds hard safety bounds.
+    ModelTooLarge,
 }
 
 /// Safe, structured diagnostic returned while compiling a model.
@@ -114,6 +116,8 @@ pub enum InputErrorKind {
     UnknownRelation,
     /// A tuple subject is not allowed by the relation definition.
     InvalidSubjectType,
+    /// An authorization revision token is malformed.
+    InvalidRevision,
 }
 
 /// Safe validation failure for entities, tenants, tuples, and requests.
@@ -161,6 +165,10 @@ pub enum EvaluationErrorKind {
     BudgetExceeded,
     /// The required exact relationship snapshot is unavailable.
     RevisionUnavailable,
+    /// The requested revision belongs to another authorization model.
+    ModelMismatch,
+    /// ListObjects cannot derive a complete candidate set from indexes.
+    UnindexedList,
     /// The relationship source failed.
     StoreUnavailable,
 }
@@ -188,6 +196,11 @@ impl EvaluationError {
     /// Creates an error for a revision no longer retained by a backend.
     pub fn revision_unavailable(message: impl Into<String>) -> Self {
         Self::new(EvaluationErrorKind::RevisionUnavailable, message)
+    }
+
+    /// Creates an error for a revision paired with the wrong model.
+    pub fn model_mismatch(message: impl Into<String>) -> Self {
+        Self::new(EvaluationErrorKind::ModelMismatch, message)
     }
 
     /// Returns the machine-readable error category.

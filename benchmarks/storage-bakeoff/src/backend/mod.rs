@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use weave_core::{
-    EntityRef, EvaluationError, Name, RelationshipReader, RelationshipTuple, Revision, TenantId,
+    AuthorizationRevision, EntityRef, EvaluationError, ModelId, Name, RelationshipReader,
+    RelationshipTuple, Revision, TenantId,
 };
 
 use crate::dataset::Record;
@@ -50,14 +51,30 @@ pub fn database_error(error: impl std::fmt::Display) -> EvaluationError {
     EvaluationError::store_unavailable(format!("storage benchmark backend failed: {error}"))
 }
 
-pub fn validate_revision(latest: u64, revision: Revision) -> Result<(), EvaluationError> {
-    if revision.as_u64() <= latest {
-        Ok(())
+pub fn validate_revision(
+    latest: u64,
+    model: ModelId,
+    revision: AuthorizationRevision,
+) -> Result<Revision, EvaluationError> {
+    if revision.model() != model {
+        return Err(EvaluationError::model_mismatch(
+            "benchmark revision uses a different authorization model",
+        ));
+    }
+    if revision.relationships().as_u64() <= latest {
+        let relationships = revision.relationships();
+        Ok(relationships)
     } else {
         Err(EvaluationError::revision_unavailable(format!(
             "revision {revision} is newer than r{latest}"
         )))
     }
+}
+
+pub fn unsupported_relationship_read() -> EvaluationError {
+    EvaluationError::store_unavailable(
+        "relationship enumeration is outside the storage bake-off workload",
+    )
 }
 
 fn recursive_size(path: &Path) -> Result<u64> {

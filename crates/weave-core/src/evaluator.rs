@@ -1,8 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::domain::{EntityRef, RelationshipTuple, RequestContext, Revision, TenantId};
+use crate::domain::{
+    AuthorizationRevision, EntityRef, RelationshipTuple, RequestContext, TenantId,
+};
 use crate::error::{EvaluationError, EvaluationErrorKind, InputError, InputErrorKind};
-use crate::model::{AuthIr, EntityType, IrExpression, Name};
+use crate::model::{AuthIr, IrExpression, Name, SubjectType};
 use crate::storage::{RelationshipReader, RelationshipSnapshot};
 
 /// Hard bounds applied to every embedded evaluation.
@@ -16,6 +18,8 @@ pub struct EvaluationLimits {
     pub max_witness_tuples: usize,
     /// Maximum list page size accepted by the embedded API.
     pub max_page_size: usize,
+    /// Maximum tuples accepted by one atomic management operation.
+    pub max_write_batch: usize,
 }
 
 impl Default for EvaluationLimits {
@@ -25,6 +29,7 @@ impl Default for EvaluationLimits {
             max_work: 10_000,
             max_witness_tuples: 64,
             max_page_size: 1_000,
+            max_write_batch: 1_000,
         }
     }
 }
@@ -55,7 +60,7 @@ pub struct EvaluationCost {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Decision {
     outcome: Outcome,
-    revision: Revision,
+    revision: AuthorizationRevision,
     witness: Vec<RelationshipTuple>,
     witness_truncated: bool,
     cost: EvaluationCost,
@@ -76,7 +81,7 @@ impl Decision {
 
     /// Returns the exact relationship snapshot used by the evaluator.
     #[must_use]
-    pub const fn revision(&self) -> Revision {
+    pub const fn revision(&self) -> AuthorizationRevision {
         self.revision
     }
 
@@ -179,7 +184,7 @@ impl CheckRequest {
 /// Snapshot-bound cursor used by the embedded list API.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListCursor {
-    revision: Revision,
+    revision: AuthorizationRevision,
     last_id: String,
     tenant: TenantId,
     subject: EntityRef,
@@ -190,7 +195,7 @@ pub struct ListCursor {
 impl ListCursor {
     /// Reconstructs a cursor at an SDK or process boundary.
     pub fn new(
-        revision: Revision,
+        revision: AuthorizationRevision,
         last_id: impl Into<String>,
         tenant: TenantId,
         subject: EntityRef,
@@ -222,7 +227,7 @@ impl ListCursor {
 
     /// Returns the exact snapshot bound to this cursor.
     #[must_use]
-    pub const fn revision(&self) -> Revision {
+    pub const fn revision(&self) -> AuthorizationRevision {
         self.revision
     }
 
@@ -315,7 +320,7 @@ impl ListObjectsRequest {
 pub struct ListPage {
     objects: Vec<EntityRef>,
     next_cursor: Option<ListCursor>,
-    revision: Revision,
+    revision: AuthorizationRevision,
 }
 
 impl ListPage {
@@ -333,7 +338,7 @@ impl ListPage {
 
     /// Returns the exact snapshot used for every decision in the page.
     #[must_use]
-    pub const fn revision(&self) -> Revision {
+    pub const fn revision(&self) -> AuthorizationRevision {
         self.revision
     }
 }
@@ -366,7 +371,7 @@ impl<'model> Evaluator<'model> {
     }
 
     /// Returns the newest coherent snapshot retained by the store.
-    pub fn latest_revision(&self) -> Result<Revision, EvaluationError> {
+    pub fn latest_revision(&self) -> Result<AuthorizationRevision, EvaluationError> {
         self.store.latest_revision()
     }
 
@@ -374,8 +379,9 @@ impl<'model> Evaluator<'model> {
     pub fn check(
         &self,
         request: &CheckRequest,
-        revision: Revision,
+        revision: AuthorizationRevision,
     ) -> Result<Decision, EvaluationError> {
+        self.validate_revision(revision)?;
         let snapshot = self.store.snapshot(revision)?;
         self.check_snapshot(request, snapshot.as_ref())
     }
@@ -385,17 +391,8 @@ impl<'model> Evaluator<'model> {
         request: &CheckRequest,
         snapshot: &dyn RelationshipSnapshot,
     ) -> Result<Decision, EvaluationError> {
-        self.validate_check(request)?;
         let mut state = EvaluationState::new(self.limits);
-        let partial = self.evaluate_named(
-            request,
-            request.resource(),
-            request.permission(),
-            snapshot,
-            0,
-            &mut BTreeSet::new(),
-            &mut state,
-        )?;
+        let partial = self.evaluate_snapshot(request, snapshot, &mut state)?;
         Ok(Decision {
             outcome: partial.outcome,
             revision: snapshot.revision(),
@@ -405,12 +402,32 @@ impl<'model> Evaluator<'model> {
         })
     }
 
+    fn evaluate_snapshot(
+        &self,
+        request: &CheckRequest,
+        snapshot: &dyn RelationshipSnapshot,
+        state: &mut EvaluationState,
+    ) -> Result<PartialDecision, EvaluationError> {
+        self.validate_check(request)?;
+        let partial = self.evaluate_named(
+            request,
+            request.resource(),
+            request.permission(),
+            snapshot,
+            0,
+            &mut BTreeSet::new(),
+            state,
+        )?;
+        Ok(partial)
+    }
+
     /// Evaluates a batch at one exact snapshot, preserving request order.
     pub fn batch_check(
         &self,
         requests: &[CheckRequest],
-        revision: Revision,
+        revision: AuthorizationRevision,
     ) -> Result<Vec<Decision>, EvaluationError> {
+        self.validate_revision(revision)?;
         let snapshot = self.store.snapshot(revision)?;
         requests
             .iter()
@@ -418,12 +435,13 @@ impl<'model> Evaluator<'model> {
             .collect()
     }
 
-    /// Lists visible resources by evaluating every known object at one snapshot.
+    /// Lists visible resources from bounded reverse-index candidates at one snapshot.
     pub fn list_objects(
         &self,
         request: &ListObjectsRequest,
-        revision: Revision,
+        revision: AuthorizationRevision,
     ) -> Result<ListPage, EvaluationError> {
+        self.validate_revision(revision)?;
         let snapshot = self.store.snapshot(revision)?;
         if request.page_size > self.limits.max_page_size {
             return Err(EvaluationError::new(
@@ -476,25 +494,28 @@ impl<'model> Evaluator<'model> {
                 )
             })?;
 
-        let indexed_relations =
-            direct_candidate_relations(expression, entity_type, &mut BTreeSet::new());
-        let indexed = match indexed_relations {
-            Some(relations) => snapshot.list_resources_by_subject(
-                &request.tenant,
-                &request.object_type,
-                &relations.into_iter().collect::<Vec<_>>(),
-                &request.subject,
-            )?,
-            None => None,
-        };
-        let mut resources = match indexed {
-            Some(resources) => resources,
-            None => snapshot.list_resources(&request.tenant, &request.object_type)?,
-        };
+        let mut planner =
+            CandidatePlanner::new(self.model, snapshot.as_ref(), request, self.limits);
+        let mut resources: Vec<EntityRef> =
+            match planner.expression(&request.object_type, expression)? {
+                Candidates::Indexed(resources) => resources.into_iter().collect(),
+                Candidates::All => {
+                    return Err(EvaluationError::new(
+                        EvaluationErrorKind::UnindexedList,
+                        format!(
+                            "permission `{}.{}` can grant without an indexed relationship",
+                            request.object_type, request.permission
+                        ),
+                    ));
+                }
+            };
+        let planner_work = planner.work();
         resources.sort_by(|left, right| left.id().cmp(right.id()));
         resources.dedup();
 
         let mut allowed = Vec::new();
+        let mut state = EvaluationState::new(self.limits);
+        state.cost.work = planner_work;
         for resource in resources {
             if request
                 .cursor
@@ -510,7 +531,11 @@ impl<'model> Evaluator<'model> {
                 resource,
                 context: request.context.clone(),
             };
-            if self.check_snapshot(&check, snapshot.as_ref())?.allowed() {
+            if self
+                .evaluate_snapshot(&check, snapshot.as_ref(), &mut state)?
+                .outcome
+                == Outcome::Allow
+            {
                 allowed.push(check.resource);
                 if allowed.len() > request.page_size {
                     break;
@@ -538,6 +563,21 @@ impl<'model> Evaluator<'model> {
             next_cursor,
             revision,
         })
+    }
+
+    fn validate_revision(&self, revision: AuthorizationRevision) -> Result<(), EvaluationError> {
+        if revision.model() == self.model.id() {
+            Ok(())
+        } else {
+            Err(EvaluationError::new(
+                EvaluationErrorKind::ModelMismatch,
+                format!(
+                    "authorization revision uses model `{}`, but evaluator uses `{}`",
+                    revision.model(),
+                    self.model.id()
+                ),
+            ))
+        }
     }
 
     fn validate_check(&self, request: &CheckRequest) -> Result<(), EvaluationError> {
@@ -751,7 +791,19 @@ impl<'model> Evaluator<'model> {
         stack: &mut BTreeSet<EvaluationKey>,
         state: &mut EvaluationState,
     ) -> Result<PartialDecision, EvaluationError> {
-        let mut tuples = snapshot.read_relation(request.tenant(), resource, relation)?;
+        let remaining = state.remaining_work();
+        let mut tuples = snapshot.read_relation(
+            request.tenant(),
+            resource,
+            relation,
+            remaining.saturating_add(1),
+        )?;
+        if tuples.len() > remaining {
+            return Err(EvaluationError::new(
+                EvaluationErrorKind::BudgetExceeded,
+                "relation fanout exceeds the configured work limit",
+            ));
+        }
         tuples.sort();
         state.cost.tuples_read = state.cost.tuples_read.saturating_add(tuples.len());
 
@@ -808,7 +860,19 @@ impl<'model> Evaluator<'model> {
         stack: &mut BTreeSet<EvaluationKey>,
         state: &mut EvaluationState,
     ) -> Result<PartialDecision, EvaluationError> {
-        let mut tuples = snapshot.read_relation(request.tenant(), resource, relation)?;
+        let remaining = state.remaining_work();
+        let mut tuples = snapshot.read_relation(
+            request.tenant(),
+            resource,
+            relation,
+            remaining.saturating_add(1),
+        )?;
+        if tuples.len() > remaining {
+            return Err(EvaluationError::new(
+                EvaluationErrorKind::BudgetExceeded,
+                "relation fanout exceeds the configured work limit",
+            ));
+        }
         tuples.sort();
         state.cost.tuples_read = state.cost.tuples_read.saturating_add(tuples.len());
 
@@ -843,51 +907,316 @@ struct EvaluationKey {
     subject: EntityRef,
 }
 
-fn direct_candidate_relations(
-    expression: &IrExpression,
-    entity_type: &EntityType,
-    visiting: &mut BTreeSet<Name>,
-) -> Option<BTreeSet<Name>> {
-    match expression {
-        IrExpression::Relation(name) => {
-            let relation = entity_type.relations().get(name)?;
-            if relation
-                .subjects()
-                .iter()
-                .any(|subject| subject.relation().is_some())
-            {
-                None
-            } else {
-                Some([name.clone()].into_iter().collect())
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Candidates {
+    Indexed(BTreeSet<EntityRef>),
+    All,
+}
+
+impl Candidates {
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::Indexed(mut left), Self::Indexed(right)) => {
+                left.extend(right);
+                Self::Indexed(left)
             }
         }
-        IrExpression::Permission(name) => {
-            if !visiting.insert(name.clone()) {
-                return None;
-            }
-            let result = entity_type
-                .permissions()
-                .get(name)
-                .and_then(|nested| direct_candidate_relations(nested, entity_type, visiting));
-            visiting.remove(name);
-            result
-        }
-        IrExpression::Union(children) => {
-            let mut candidates = BTreeSet::new();
-            for child in children {
-                candidates.extend(direct_candidate_relations(child, entity_type, visiting)?);
-            }
-            Some(candidates)
-        }
-        IrExpression::Intersection(children) => children
-            .iter()
-            .filter_map(|child| direct_candidate_relations(child, entity_type, visiting))
-            .min_by_key(BTreeSet::len),
-        IrExpression::Exclusion(base, _) => direct_candidate_relations(base, entity_type, visiting),
-        IrExpression::Condition { .. }
-        | IrExpression::TraverseRelation { .. }
-        | IrExpression::TraversePermission { .. } => None,
     }
+
+    fn intersection(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::All, other) | (other, Self::All) => other,
+            (Self::Indexed(left), Self::Indexed(right)) => {
+                Self::Indexed(left.intersection(&right).cloned().collect())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct PlanKey {
+    entity_type: Name,
+    name: Name,
+}
+
+struct CandidatePlanner<'a> {
+    model: &'a AuthIr,
+    snapshot: &'a dyn RelationshipSnapshot,
+    request: &'a ListObjectsRequest,
+    limits: EvaluationLimits,
+    subjects: Option<BTreeSet<EntityRef>>,
+    memo: BTreeMap<PlanKey, Candidates>,
+    visiting: BTreeSet<PlanKey>,
+    work: usize,
+}
+
+impl<'a> CandidatePlanner<'a> {
+    fn new(
+        model: &'a AuthIr,
+        snapshot: &'a dyn RelationshipSnapshot,
+        request: &'a ListObjectsRequest,
+        limits: EvaluationLimits,
+    ) -> Self {
+        Self {
+            model,
+            snapshot,
+            request,
+            limits,
+            subjects: None,
+            memo: BTreeMap::new(),
+            visiting: BTreeSet::new(),
+            work: 0,
+        }
+    }
+
+    const fn work(&self) -> usize {
+        self.work
+    }
+
+    fn named(&mut self, entity_type: &Name, name: &Name) -> Result<Candidates, EvaluationError> {
+        let key = PlanKey {
+            entity_type: entity_type.clone(),
+            name: name.clone(),
+        };
+        if self.visiting.contains(&key) {
+            return Ok(self
+                .memo
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| Candidates::Indexed(BTreeSet::new())));
+        }
+        let definition = self.model.types().get(entity_type).ok_or_else(|| {
+            EvaluationError::new(
+                EvaluationErrorKind::InvalidRequest,
+                format!("unknown candidate type `{entity_type}`"),
+            )
+        })?;
+        if definition.relations().contains_key(name) {
+            if let Some(cached) = self.memo.get(&key) {
+                return Ok(cached.clone());
+            }
+            let candidates = self.relation(entity_type, name)?;
+            self.memo.insert(key, candidates.clone());
+            return Ok(candidates);
+        }
+        let expression = definition.permissions().get(name).cloned().ok_or_else(|| {
+            EvaluationError::new(
+                EvaluationErrorKind::InvalidRequest,
+                format!("unknown candidate symbol `{entity_type}.{name}`"),
+            )
+        })?;
+        self.memo
+            .entry(key.clone())
+            .or_insert_with(|| Candidates::Indexed(BTreeSet::new()));
+        self.visiting.insert(key.clone());
+
+        for iteration in 0..=self.limits.max_depth {
+            let before = self.memo[&key].clone();
+            let computed = self.expression(entity_type, &expression)?;
+            let next = before.clone().union(computed);
+            self.memo.insert(key.clone(), next.clone());
+            if next == before || matches!(next, Candidates::All) {
+                self.visiting.remove(&key);
+                return Ok(next);
+            }
+            if iteration == self.limits.max_depth {
+                self.visiting.remove(&key);
+                return Err(EvaluationError::new(
+                    EvaluationErrorKind::BudgetExceeded,
+                    "list candidate traversal exceeded maximum depth",
+                ));
+            }
+        }
+        self.visiting.remove(&key);
+        Ok(self.memo[&key].clone())
+    }
+
+    fn expression(
+        &mut self,
+        entity_type: &Name,
+        expression: &IrExpression,
+    ) -> Result<Candidates, EvaluationError> {
+        match expression {
+            IrExpression::Relation(name) | IrExpression::Permission(name) => {
+                self.named(entity_type, name)
+            }
+            IrExpression::Condition { .. } => Ok(Candidates::All),
+            IrExpression::TraverseRelation { relation, target }
+            | IrExpression::TraversePermission { relation, target } => {
+                self.traversal(entity_type, relation, target)
+            }
+            IrExpression::Union(children) => {
+                let mut result = Candidates::Indexed(BTreeSet::new());
+                for child in children {
+                    result = result.union(self.expression(entity_type, child)?);
+                }
+                Ok(result)
+            }
+            IrExpression::Intersection(children) => {
+                let mut result = Candidates::All;
+                for child in children {
+                    result = result.intersection(self.expression(entity_type, child)?);
+                }
+                Ok(result)
+            }
+            IrExpression::Exclusion(base, _) => self.expression(entity_type, base),
+        }
+    }
+
+    fn relation(
+        &mut self,
+        entity_type: &Name,
+        relation: &Name,
+    ) -> Result<Candidates, EvaluationError> {
+        let shapes = self.model.types()[entity_type].relations()[relation]
+            .subjects()
+            .to_vec();
+        let subjects = self.expanded_subjects()?.clone();
+        let mut resources = BTreeSet::new();
+        for subject in subjects
+            .iter()
+            .filter(|subject| shapes.iter().any(|shape| matches_shape(subject, shape)))
+        {
+            resources.extend(self.reverse(entity_type, relation, subject)?);
+        }
+        Ok(Candidates::Indexed(resources))
+    }
+
+    fn traversal(
+        &mut self,
+        entity_type: &Name,
+        relation: &Name,
+        target: &Name,
+    ) -> Result<Candidates, EvaluationError> {
+        let definition = &self.model.types()[entity_type].relations()[relation];
+        let subject_types = definition.subjects().to_vec();
+        let mut resources = BTreeSet::new();
+        for subject_type in subject_types {
+            let targets = self.named(subject_type.kind(), target)?;
+            let Candidates::Indexed(targets) = targets else {
+                return Ok(Candidates::All);
+            };
+            for target_resource in targets {
+                resources.extend(self.reverse(entity_type, relation, &target_resource)?);
+            }
+        }
+        Ok(Candidates::Indexed(resources))
+    }
+
+    fn expanded_subjects(&mut self) -> Result<&BTreeSet<EntityRef>, EvaluationError> {
+        if self.subjects.is_none() {
+            let userset_relations = self
+                .model
+                .types()
+                .iter()
+                .flat_map(|(resource_type, definition)| {
+                    definition
+                        .relations()
+                        .iter()
+                        .filter(|(relation, _)| self.userset_is_referenced(resource_type, relation))
+                        .map(|(relation, definition)| {
+                            (
+                                resource_type.clone(),
+                                relation.clone(),
+                                definition.subjects().to_vec(),
+                            )
+                        })
+                })
+                .collect::<Vec<_>>();
+            let mut found = BTreeSet::from([self.request.subject.clone()]);
+            let mut queue = VecDeque::from([(self.request.subject.clone(), 0_usize)]);
+            while let Some((subject, depth)) = queue.pop_front() {
+                for (resource_type, relation, shapes) in &userset_relations {
+                    if !shapes.iter().any(|shape| matches_shape(&subject, shape)) {
+                        continue;
+                    }
+                    for resource in self.reverse(resource_type, relation, &subject)? {
+                        let userset = EntityRef::subject_set(
+                            resource.kind().as_str(),
+                            resource.id(),
+                            relation.as_str(),
+                        )
+                        .map_err(|error| {
+                            EvaluationError::new(
+                                EvaluationErrorKind::StoreUnavailable,
+                                error.to_string(),
+                            )
+                        })?;
+                        if found.insert(userset.clone()) {
+                            if depth >= self.limits.max_depth {
+                                return Err(EvaluationError::new(
+                                    EvaluationErrorKind::BudgetExceeded,
+                                    "subject-set expansion exceeded maximum depth",
+                                ));
+                            }
+                            queue.push_back((userset, depth + 1));
+                        }
+                    }
+                }
+            }
+            self.subjects = Some(found);
+        }
+        self.subjects.as_ref().ok_or_else(|| {
+            EvaluationError::new(
+                EvaluationErrorKind::StoreUnavailable,
+                "candidate subject expansion failed",
+            )
+        })
+    }
+
+    fn userset_is_referenced(&self, kind: &Name, relation: &Name) -> bool {
+        self.model.types().values().any(|entity_type| {
+            entity_type.relations().values().any(|candidate| {
+                candidate
+                    .subjects()
+                    .iter()
+                    .any(|subject| subject.kind() == kind && subject.relation() == Some(relation))
+            })
+        })
+    }
+
+    fn reverse(
+        &mut self,
+        resource_type: &Name,
+        relation: &Name,
+        subject: &EntityRef,
+    ) -> Result<Vec<EntityRef>, EvaluationError> {
+        let remaining = self.limits.max_work.saturating_sub(self.work);
+        if remaining == 0 {
+            return Err(EvaluationError::new(
+                EvaluationErrorKind::BudgetExceeded,
+                "list candidate work exceeds the configured limit",
+            ));
+        }
+        let resources = self
+            .snapshot
+            .list_resources_by_subject(
+                &self.request.tenant,
+                resource_type,
+                std::slice::from_ref(relation),
+                subject,
+                remaining.saturating_add(1),
+            )?
+            .ok_or_else(|| {
+                EvaluationError::new(
+                    EvaluationErrorKind::UnindexedList,
+                    "relationship backend does not provide a reverse index",
+                )
+            })?;
+        if resources.len() > remaining {
+            return Err(EvaluationError::new(
+                EvaluationErrorKind::BudgetExceeded,
+                "list candidate work exceeds the configured limit",
+            ));
+        }
+        self.work += resources.len();
+        Ok(resources)
+    }
+}
+
+fn matches_shape(subject: &EntityRef, shape: &SubjectType) -> bool {
+    subject.kind() == shape.kind() && subject.relation() == shape.relation()
 }
 
 struct EvaluationState {
@@ -930,6 +1259,10 @@ impl EvaluationState {
         } else {
             Ok(())
         }
+    }
+
+    const fn remaining_work(&self) -> usize {
+        self.limits.max_work.saturating_sub(self.cost.work)
     }
 
     fn extend_witness(

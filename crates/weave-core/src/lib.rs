@@ -11,7 +11,15 @@ mod model;
 mod parser;
 mod storage;
 
-pub use domain::{EntityRef, Mutation, RelationshipTuple, RequestContext, Revision, TenantId};
+/// Maximum UTF-8 bytes accepted by the model compiler.
+pub const MAX_MODEL_SOURCE_BYTES: usize = 256 * 1024;
+/// Hard upper bound for one atomic backend write.
+pub const MAX_WRITE_BATCH: usize = 100_000;
+
+pub use domain::{
+    AuthorizationRevision, EntityRef, ModelId, Mutation, RelationshipFilter, RelationshipTuple,
+    RequestContext, Revision, TenantId,
+};
 pub use error::{
     EvaluationError, EvaluationErrorKind, InputError, InputErrorKind, ModelError, ModelErrorKind,
 };

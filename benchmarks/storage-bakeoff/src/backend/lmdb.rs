@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -7,15 +6,14 @@ use anyhow::Result;
 use heed::types::Bytes;
 use heed::{Database, Env, EnvOpenOptions};
 use weave_core::{
-    EntityRef, EvaluationError, Name, RelationshipReader, RelationshipSnapshot, RelationshipTuple,
-    Revision, TenantId,
+    AuthorizationRevision, EntityRef, EvaluationError, ModelId, Name, RelationshipFilter,
+    RelationshipReader, RelationshipSnapshot, RelationshipTuple, Revision, TenantId,
 };
 
-use super::{BenchStore, database_error, validate_revision};
+use super::{BenchStore, database_error, unsupported_relationship_read, validate_revision};
 use crate::dataset::{
-    LIVE, Record, decode_forward, decode_resource, decode_reverse, forward_key, forward_prefix,
-    kind_tag, record_at, record_to_tuple, relation_tag, resource_key, resource_prefix, reverse_key,
-    reverse_prefix, spine_records,
+    LIVE, Record, decode_forward, decode_reverse, forward_key, forward_prefix, kind_tag, record_at,
+    record_to_tuple, relation_tag, resource_key, reverse_key, reverse_prefix, spine_records,
 };
 
 type LmdbDatabases = (
@@ -34,6 +32,7 @@ pub struct LmdbStore {
     metadata: Database<Bytes, Bytes>,
     map_size: usize,
     latest: AtomicU64,
+    model: ModelId,
 }
 
 impl LmdbStore {
@@ -128,15 +127,18 @@ impl LmdbStore {
 }
 
 impl RelationshipReader for LmdbStore {
-    fn latest_revision(&self) -> Result<Revision, EvaluationError> {
-        Ok(Revision::from_u64(self.latest.load(Ordering::Acquire)))
+    fn latest_revision(&self) -> Result<AuthorizationRevision, EvaluationError> {
+        Ok(AuthorizationRevision::new(
+            self.model,
+            Revision::from_u64(self.latest.load(Ordering::Acquire)),
+        ))
     }
 
     fn snapshot(
         &self,
-        revision: Revision,
+        revision: AuthorizationRevision,
     ) -> Result<Box<dyn RelationshipSnapshot + '_>, EvaluationError> {
-        validate_revision(self.latest.load(Ordering::Acquire), revision)?;
+        validate_revision(self.latest.load(Ordering::Acquire), self.model, revision)?;
         Ok(Box::new(LmdbSnapshot {
             store: self,
             revision,
@@ -146,11 +148,11 @@ impl RelationshipReader for LmdbStore {
 
 struct LmdbSnapshot<'a> {
     store: &'a LmdbStore,
-    revision: Revision,
+    revision: AuthorizationRevision,
 }
 
 impl RelationshipSnapshot for LmdbSnapshot<'_> {
-    fn revision(&self) -> Revision {
+    fn revision(&self) -> AuthorizationRevision {
         self.revision
     }
 
@@ -159,6 +161,7 @@ impl RelationshipSnapshot for LmdbSnapshot<'_> {
         tenant: &TenantId,
         resource: &EntityRef,
         relation: &Name,
+        limit: usize,
     ) -> Result<Vec<RelationshipTuple>, EvaluationError> {
         if tenant.as_str() != "t1" {
             return Ok(Vec::new());
@@ -168,42 +171,21 @@ impl RelationshipSnapshot for LmdbSnapshot<'_> {
             resource.id().parse().map_err(database_error)?,
             relation_tag(relation.as_str()).map_err(database_error)?,
         );
-        self.store
-            .read_forward(&prefix, self.revision)
-            .map_err(database_error)
+        let mut tuples = self
+            .store
+            .read_forward(&prefix, self.revision.relationships())
+            .map_err(database_error)?;
+        tuples.truncate(limit);
+        Ok(tuples)
     }
 
-    fn list_resources(
+    fn read_relationships(
         &self,
-        tenant: &TenantId,
-        resource_type: &Name,
-    ) -> Result<Vec<EntityRef>, EvaluationError> {
-        if tenant.as_str() != "t1" {
-            return Ok(Vec::new());
-        }
-        let kind = kind_tag(resource_type.as_str()).map_err(database_error)?;
-        let prefix = resource_prefix(kind);
-        let transaction = self.store.environment.read_txn().map_err(database_error)?;
-        let mut ids = BTreeSet::new();
-        for entry in self
-            .store
-            .resources
-            .prefix_iter(&transaction, prefix.as_slice())
-            .map_err(database_error)?
-        {
-            let (key, deleted) = entry.map_err(database_error)?;
-            let deleted = u64::from_be_bytes(deleted.try_into().map_err(database_error)?);
-            if let Some((_, id)) =
-                decode_resource(key, deleted, self.revision).map_err(database_error)?
-            {
-                ids.insert(id);
-            }
-        }
-        ids.into_iter()
-            .map(|id| {
-                EntityRef::new(resource_type.as_str(), id.to_string()).map_err(database_error)
-            })
-            .collect()
+        _filter: &RelationshipFilter,
+        _after: Option<&RelationshipTuple>,
+        _limit: usize,
+    ) -> Result<Vec<RelationshipTuple>, EvaluationError> {
+        Err(unsupported_relationship_read())
     }
 }
 
@@ -211,6 +193,7 @@ impl BenchStore for LmdbStore {
     const NAME: &'static str = "LMDB";
 
     fn create(path: &Path, maximum_records: u64) -> Result<Self> {
+        let model = crate::workload::model()?.id();
         let raw_map_size = usize::try_from(maximum_records.saturating_mul(640))
             .unwrap_or(usize::MAX)
             .max(1 << 30);
@@ -235,6 +218,7 @@ impl BenchStore for LmdbStore {
             metadata,
             map_size,
             latest: AtomicU64::new(latest),
+            model,
         })
     }
 
@@ -352,7 +336,12 @@ impl BenchStore for LmdbStore {
         relation: &Name,
         revision: Revision,
     ) -> Result<Vec<RelationshipTuple>, EvaluationError> {
-        validate_revision(self.latest.load(Ordering::Acquire), revision)?;
+        let authorization_revision = AuthorizationRevision::new(self.model, revision);
+        validate_revision(
+            self.latest.load(Ordering::Acquire),
+            self.model,
+            authorization_revision,
+        )?;
         if tenant.as_str() != "t1" {
             return Ok(Vec::new());
         }
