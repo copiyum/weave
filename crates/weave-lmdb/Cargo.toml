@@ -1,14 +1,23 @@
 [package]
-name = "weave-lmdb"
+name = "project-weave-lmdb"
 description = "Durable LMDB relationship storage for Project Weave"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["authorization", "rbac", "rebac", "lmdb"]
+categories = ["authentication", "database"]
+
+[lib]
+name = "weave_lmdb"
 
 [dependencies]
 blake3 = "1.8"
-heed = "0.22"
-weave-core = { path = "../weave-core" }
+heed = "=0.22.0"
+weave-core = { package = "project-weave-core", version = "0.1.0", path = "../weave-core" }
 
 [dev-dependencies]
 tempfile = "3.23"

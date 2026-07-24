@@ -1,0 +1,12 @@
+{
+  "name": "@project-weave/node-linux-x64-gnu",
+  "version": "0.1.0",
+  "main": "weave.linux-x64-gnu.node",
+  "files": ["weave.linux-x64-gnu.node"],
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "libc": ["glibc"],
+  "engines": {"node": ">=22"},
+  "license": "MIT",
+  "publishConfig": {"access": "public", "provenance": true}
+}

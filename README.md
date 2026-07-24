@@ -27,13 +27,12 @@ crates/weave-lmdb/      Durable LMDB store and performance benchmark
 packages/weave-node/    Node-API and TypeScript SDK
 tests/corpus/           Shared Rust/Node behavior cases
 docs/                   Docusaurus documentation site
-fuzz/                   Parser fuzz target
+fuzz/                   Compiler, evaluator, decoder, and manifest fuzz targets
 ```
 
 ## Verify
 
 ```sh
-export PATH="/Users/ash/.cargo/bin:$PATH"
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -58,6 +57,6 @@ Start with the [documentation](docs/content/index.md) or run the [Node example](
 
 ## Status
 
-The engine supports typed immutable models, nested groups, hierarchical permissions, boolean conditions, preconditioned tuple mutations, relationship pagination and filtered deletion, `check`, `batchCheck`, recursively indexed `listObjects`, bounded witnesses, exact model-plus-data revisions, bounded LMDB history, compact backup/restore, and Node/Rust parity. A network server and replication are not implemented.
+The engine supports explicit immutable model activation, nested groups, hierarchical permissions, wildcards and exclusions, contextual tuples, `check`, per-item `batchCheck`, indexed `listObjects` and `listSubjects`, exact model-plus-data revisions, bounded LMDB history, integrity verification, physical backup/restore, portable logical transfer, and Node/Rust parity. `check` is synchronous; blocking Node operations return Promises. A network server and replication are intentionally outside the embedded-v1 boundary.
 
 MIT licensed.

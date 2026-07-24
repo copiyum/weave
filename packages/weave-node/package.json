@@ -2,12 +2,29 @@
   "name": "@project-weave/node",
   "version": "0.1.0",
   "description": "Embedded RBAC/ReBAC authorization engine for Node.js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/copiyum/weave.git",
+    "directory": "packages/weave-node"
+  },
+  "homepage": "https://github.com/copiyum/weave",
+  "keywords": ["authorization", "rbac", "rebac", "embedded", "lmdb"],
+  "sideEffects": false,
   "main": "index.js",
+  "module": "index.mjs",
   "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.js"
+    }
+  },
   "files": [
     "index.js",
+    "index.mjs",
     "index.d.ts",
-    "*.node"
+    "README.md"
   ],
   "scripts": {
     "build": "napi build --platform --release --no-js",
@@ -22,15 +39,30 @@
       "aarch64-apple-darwin",
       "x86_64-unknown-linux-gnu",
       "aarch64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-musl",
       "x86_64-pc-windows-msvc"
     ]
+  },
+  "optionalDependencies": {
+    "@project-weave/node-darwin-arm64": "0.1.0",
+    "@project-weave/node-darwin-x64": "0.1.0",
+    "@project-weave/node-linux-arm64-gnu": "0.1.0",
+    "@project-weave/node-linux-arm64-musl": "0.1.0",
+    "@project-weave/node-linux-x64-gnu": "0.1.0",
+    "@project-weave/node-linux-x64-musl": "0.1.0",
+    "@project-weave/node-win32-x64-msvc": "0.1.0"
   },
   "devDependencies": {
     "@napi-rs/cli": "3.7.3",
     "typescript": "7.0.2"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
 }

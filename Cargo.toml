@@ -7,6 +7,10 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/copiyum/weave"
+homepage = "https://github.com/copiyum/weave"
+readme = "README.md"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

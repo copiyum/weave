@@ -2,17 +2,58 @@
 /* eslint-disable */
 export declare class WeaveEngine {
   constructor(modelSource: string, limits?: EngineLimits | undefined | null, storage?: StorageOptions | undefined | null)
-  write(mutations: Array<MutationInput>, expectedRevision?: string | undefined | null): string
+  /** Releases this engine handle. Already queued work is allowed to finish. */
+  close(): boolean
+  modelInfo(revision?: string | undefined | null): ModelInfoOutput
+  activationDryRun(modelSource: string): Promise<ActivationReportOutput>
+  activateModel(modelSource: string, expectedRevision: string): Promise<string>
+  modelHistory(after: string | undefined | null, limit: number): Promise<Array<ModelVersionOutput>>
+  write(mutations: Array<MutationInput>, expectedRevision?: string | undefined | null): Promise<string>
   check(request: CheckInput, revision?: string | undefined | null): DecisionOutput
-  batchCheck(requests: Array<CheckInput>, revision?: string | undefined | null): Array<DecisionOutput>
-  listObjects(input: ListObjectsInput): ListPageOutput
-  readRelationships(input: RelationshipFilterInput, revision: string | undefined | null, pageSize: number, after?: TupleInput | undefined | null): RelationshipPageOutput
-  deleteRelationships(input: RelationshipFilterInput, expectedRevision?: string | undefined | null): string
-  backup(path: string): void
-  pruneHistory(): string
+  batchCheck(requests: Array<CheckInput>, revision?: string | undefined | null): Promise<Array<BatchResultOutput>>
+  runAssertions(source: string, revision?: string | undefined | null): Promise<AssertionReportOutput>
+  listObjects(input: ListObjectsInput): Promise<ListPageOutput>
+  listSubjects(input: ListSubjectsInput): Promise<ListSubjectsPageOutput>
+  readRelationships(input: RelationshipFilterInput, revision: string | undefined | null, pageSize: number, cursor?: string | undefined | null): Promise<RelationshipPageOutput>
+  deleteRelationships(input: RelationshipFilterInput, expectedRevision?: string | undefined | null): Promise<string>
+  backup(path: string): Promise<string>
+  exportLogical(path: string, revision?: string | undefined | null): Promise<LogicalExportOutput>
+  pruneHistory(): Promise<string>
+  verifyIntegrity(full?: boolean | undefined | null): Promise<IntegrityReportOutput>
+  clearStaleReaders(): Promise<number>
   storageStats(): StorageStatsOutput
 }
 export type JsWeaveEngine = WeaveEngine
+
+export interface ActivationReportOutput {
+  checkedShapes: number
+  checkedTuples: number
+  incompatibleTuples: number
+  samples: Array<string>
+}
+
+export interface AssertionFailureOutput {
+  line: number
+  expected: 'allow' | 'deny' | 'indeterminate'
+  actual: 'allow' | 'deny' | 'indeterminate'
+}
+
+export interface AssertionReportOutput {
+  compatible: boolean
+  checked: number
+  failures: Array<AssertionFailureOutput>
+}
+
+export interface BatchErrorOutput {
+  code: 'WEAVE_INVALID_ARGUMENT' | 'WEAVE_MODEL_MISMATCH' | 'WEAVE_REVISION_UNAVAILABLE' | 'WEAVE_BUDGET_EXCEEDED' | 'WEAVE_UNINDEXED_LIST' | 'WEAVE_STORE_UNAVAILABLE'
+  message: string
+}
+
+export interface BatchResultOutput {
+  correlationId?: string
+  decision?: DecisionOutput
+  error?: BatchErrorOutput
+}
 
 export interface CheckInput {
   tenant: string
@@ -20,6 +61,8 @@ export interface CheckInput {
   permission: string
   resource: string
   context?: Array<ContextInput>
+  contextualTuples?: Array<TupleInput>
+  correlationId?: string
 }
 
 export interface ContextInput {
@@ -27,26 +70,8 @@ export interface ContextInput {
   value: boolean
 }
 
-export interface CursorInput {
-  revision: string
-  lastId: string
-  tenant: string
-  subject: string
-  permission: string
-  objectType: string
-}
-
-export interface CursorOutput {
-  revision: string
-  lastId: string
-  tenant: string
-  subject: string
-  permission: string
-  objectType: string
-}
-
 export interface DecisionOutput {
-  outcome: string
+  outcome: 'allow' | 'deny' | 'indeterminate'
   allowed: boolean
   revision: string
   witness: Array<string>
@@ -60,6 +85,7 @@ export interface EngineLimits {
   maxWitnessTuples?: number
   maxPageSize?: number
   maxWriteBatch?: number
+  maxContextualTuples?: number
 }
 
 export interface EvaluationCostOutput {
@@ -68,26 +94,93 @@ export interface EvaluationCostOutput {
   maxDepth: number
 }
 
+export declare function importLogical(source: string, target: string): Promise<LogicalImportOutput>
+
+export declare function inspectStore(path: string): Promise<StoreInspectionOutput>
+
+export interface IntegrityReportOutput {
+  healthy: boolean
+  full: boolean
+  checkedRecords: number
+  findings: Array<string>
+  truncated: boolean
+}
+
 export interface ListObjectsInput {
   tenant: string
   subject: string
   permission: string
   objectType: string
   pageSize: number
-  cursor?: CursorInput
+  cursor?: string
   context?: Array<ContextInput>
+  contextualTuples?: Array<TupleInput>
 }
 
 export interface ListPageOutput {
   objects: Array<string>
   revision: string
-  nextCursor?: CursorOutput
+  nextCursor?: string
+}
+
+export interface ListSubjectsInput {
+  tenant: string
+  resource: string
+  permission: string
+  subjectType: string
+  pageSize: number
+  cursor?: string
+  context?: Array<ContextInput>
+  contextualTuples?: Array<TupleInput>
+}
+
+export interface ListSubjectsPageOutput {
+  wildcard: boolean
+  subjects: Array<string>
+  revision: string
+  nextCursor?: string
+}
+
+export interface LogicalExportOutput {
+  formatVersion: number
+  revision: string
+  tuples: number
+  digest: string
+}
+
+export interface LogicalImportOutput {
+  sourceRevision: string
+  importedRevision: string
+  tuples: number
+  modelSource: string
+}
+
+export declare function migrateStore(path: string, modelSource: string): Promise<StoreInspectionOutput>
+
+export interface MigrationPlanOutput {
+  from: number
+  to: number
+  required: boolean
+}
+
+export interface ModelInfoOutput {
+  id: string
+  languageVersion: number
+  source: string
+}
+
+export interface ModelVersionOutput {
+  id: string
+  activatedAt: string
+  source: string
 }
 
 export interface MutationInput {
-  operation: string
+  operation: 'touch' | 'delete'
   tuple: TupleInput
 }
+
+export declare function planMigration(path: string): Promise<MigrationPlanOutput>
 
 export interface RelationshipFilterInput {
   tenant: string
@@ -99,26 +192,44 @@ export interface RelationshipFilterInput {
 export interface RelationshipPageOutput {
   relationships: Array<TupleInput>
   revision: string
-  nextCursor?: TupleInput
+  nextCursor?: string
+}
+
+export declare function restoreBackup(backup: string, target: string): Promise<RestoreOutput>
+
+export interface RestoreOutput {
+  revision: string
+  modelSource: string
 }
 
 export interface StorageOptions {
-  kind: string
+  kind: 'memory' | 'lmdb'
   path?: string
   mapSizeMb?: number
   maxReaders?: number
   maxHistoryRevisions?: number
-  restoreFrom?: string
 }
 
 export interface StorageStatsOutput {
+  schemaVersion: number
   latestRevision: string
   oldestRelationshipRevision: string
   retainedRevisions: number
   liveTuples: number
+  maxHistoryRevisions: number
+  maxReaders: number
+  readers: number
+  expirationRecords: number
   mapSizeBytes: number
   usedBytes: number
   fileBytes: number
+}
+
+export interface StoreInspectionOutput {
+  schemaVersion: number
+  currentSchemaVersion: number
+  latestRevision?: string
+  activeModel?: string
 }
 
 export interface TupleInput {
@@ -127,3 +238,5 @@ export interface TupleInput {
   relation: string
   subject: string
 }
+
+export declare function validateModel(modelSource: string): ModelInfoOutput

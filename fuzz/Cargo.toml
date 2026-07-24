@@ -8,12 +8,35 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+blake3 = "1.8"
 libfuzzer-sys = "0.4"
-weave-core = { path = "../crates/weave-core" }
+weave-core = { package = "project-weave-core", path = "../crates/weave-core" }
+weave-lmdb = { package = "project-weave-lmdb", path = "../crates/weave-lmdb" }
 
 [[bin]]
 name = "model_parser"
 path = "fuzz_targets/model_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "evaluator"
+path = "fuzz_targets/evaluator.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "logical_decoder"
+path = "fuzz_targets/logical_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "assertion_manifest"
+path = "fuzz_targets/assertion_manifest.rs"
 test = false
 doc = false
 bench = false

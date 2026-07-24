@@ -1,0 +1,35 @@
+name: Release benchmarks
+
+on:
+  schedule:
+    - cron: "43 3 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - run: >-
+          cargo run --release --manifest-path benchmarks/storage-bakeoff/Cargo.toml --
+          run --profile full
+          --output benchmarks/storage-bakeoff/results/storage-bakeoff.html
+          --data-dir target/storage-bakeoff-data
+      - run: |
+          set -o pipefail
+          : > benchmarks/storage-bakeoff/results/production-lmdb.txt
+          for tuples in 10000 1000000 10000000 25000000; do
+            WEAVE_BENCH_TUPLES="$tuples" WEAVE_BENCH_CHECKS=200000 \
+              cargo bench -p project-weave-lmdb --bench authorization 2>&1 \
+              | tee -a benchmarks/storage-bakeoff/results/production-lmdb.txt
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: storage-benchmark-results
+          path: benchmarks/storage-bakeoff/results
+          if-no-files-found: error

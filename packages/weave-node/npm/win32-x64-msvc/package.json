@@ -1,0 +1,11 @@
+{
+  "name": "@project-weave/node-win32-x64-msvc",
+  "version": "0.1.0",
+  "main": "weave.win32-x64-msvc.node",
+  "files": ["weave.win32-x64-msvc.node"],
+  "os": ["win32"],
+  "cpu": ["x64"],
+  "engines": {"node": ">=22"},
+  "license": "MIT",
+  "publishConfig": {"access": "public", "provenance": true}
+}

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::contextual::ContextualSnapshot;
 use crate::domain::{
     AuthorizationRevision, EntityRef, RelationshipTuple, RequestContext, TenantId,
 };
@@ -20,6 +21,8 @@ pub struct EvaluationLimits {
     pub max_page_size: usize,
     /// Maximum tuples accepted by one atomic management operation.
     pub max_write_batch: usize,
+    /// Maximum request-scoped relationship tuples.
+    pub max_contextual_tuples: usize,
 }
 
 impl Default for EvaluationLimits {
@@ -30,6 +33,7 @@ impl Default for EvaluationLimits {
             max_witness_tuples: 64,
             max_page_size: 1_000,
             max_write_batch: 1_000,
+            max_contextual_tuples: 1_000,
         }
     }
 }
@@ -112,6 +116,8 @@ pub struct CheckRequest {
     permission: Name,
     resource: EntityRef,
     context: RequestContext,
+    contextual_tuples: Vec<RelationshipTuple>,
+    correlation_id: Option<String>,
 }
 
 impl CheckRequest {
@@ -128,10 +134,22 @@ impl CheckRequest {
                 "a check subject must be a concrete entity",
             ));
         }
+        if subject.is_wildcard() {
+            return Err(InputError::new(
+                InputErrorKind::InvalidResource,
+                "a check subject must be concrete",
+            ));
+        }
         if resource.relation().is_some() {
             return Err(InputError::new(
                 InputErrorKind::InvalidResource,
                 "a check resource must be a concrete entity",
+            ));
+        }
+        if resource.is_wildcard() {
+            return Err(InputError::new(
+                InputErrorKind::InvalidResource,
+                "a check resource must be concrete",
             ));
         }
         Ok(Self {
@@ -140,6 +158,8 @@ impl CheckRequest {
             permission: Name::new(permission.into())?,
             resource,
             context: RequestContext::new(),
+            contextual_tuples: Vec::new(),
+            correlation_id: None,
         })
     }
 
@@ -148,6 +168,26 @@ impl CheckRequest {
     pub fn with_context(mut self, context: RequestContext) -> Self {
         self.context = context;
         self
+    }
+
+    /// Replaces bounded request-scoped relationship tuples.
+    #[must_use]
+    pub fn with_contextual_tuples(mut self, tuples: Vec<RelationshipTuple>) -> Self {
+        self.contextual_tuples = tuples;
+        self
+    }
+
+    /// Attaches a caller-owned identifier that is not part of authorization semantics.
+    pub fn with_correlation_id(mut self, id: impl Into<String>) -> Result<Self, InputError> {
+        let id = id.into();
+        if id.is_empty() || id.chars().count() > 128 {
+            return Err(InputError::new(
+                InputErrorKind::InvalidEntityId,
+                "correlation ID must contain between 1 and 128 characters",
+            ));
+        }
+        self.correlation_id = Some(id);
+        Ok(self)
     }
 
     /// Returns the tenant boundary.
@@ -178,6 +218,43 @@ impl CheckRequest {
     #[must_use]
     pub const fn context(&self) -> &RequestContext {
         &self.context
+    }
+
+    /// Returns request-scoped relationship tuples.
+    #[must_use]
+    pub fn contextual_tuples(&self) -> &[RelationshipTuple] {
+        &self.contextual_tuples
+    }
+
+    /// Returns the optional caller-owned correlation identifier.
+    #[must_use]
+    pub fn correlation_id(&self) -> Option<&str> {
+        self.correlation_id.as_deref()
+    }
+}
+
+/// One independently evaluated item from a coherent batch snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchResult {
+    correlation_id: Option<String>,
+    result: Result<Decision, EvaluationError>,
+}
+
+impl BatchResult {
+    /// Returns the optional caller-owned correlation identifier.
+    #[must_use]
+    pub fn correlation_id(&self) -> Option<&str> {
+        self.correlation_id.as_deref()
+    }
+
+    /// Returns this item's decision or stable evaluation error.
+    pub const fn result(&self) -> &Result<Decision, EvaluationError> {
+        &self.result
+    }
+
+    /// Consumes the item and returns its decision or error.
+    pub fn into_result(self) -> Result<Decision, EvaluationError> {
+        self.result
     }
 }
 
@@ -272,6 +349,7 @@ pub struct ListObjectsRequest {
     page_size: usize,
     cursor: Option<ListCursor>,
     context: RequestContext,
+    contextual_tuples: Vec<RelationshipTuple>,
 }
 
 impl ListObjectsRequest {
@@ -290,6 +368,12 @@ impl ListObjectsRequest {
                 "a list subject must be a concrete entity",
             ));
         }
+        if subject.is_wildcard() {
+            return Err(InputError::new(
+                InputErrorKind::InvalidResource,
+                "a list subject must be concrete",
+            ));
+        }
         if page_size == 0 {
             return Err(InputError::new(
                 InputErrorKind::InvalidEntityId,
@@ -304,6 +388,7 @@ impl ListObjectsRequest {
             page_size,
             cursor,
             context: RequestContext::new(),
+            contextual_tuples: Vec::new(),
         })
     }
 
@@ -311,6 +396,13 @@ impl ListObjectsRequest {
     #[must_use]
     pub fn with_context(mut self, context: RequestContext) -> Self {
         self.context = context;
+        self
+    }
+
+    /// Replaces bounded request-scoped relationship tuples.
+    #[must_use]
+    pub fn with_contextual_tuples(mut self, tuples: Vec<RelationshipTuple>) -> Self {
+        self.contextual_tuples = tuples;
         self
     }
 }
@@ -337,6 +429,180 @@ impl ListPage {
     }
 
     /// Returns the exact snapshot used for every decision in the page.
+    #[must_use]
+    pub const fn revision(&self) -> AuthorizationRevision {
+        self.revision
+    }
+}
+
+/// Snapshot-bound cursor for `ListSubjects`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListSubjectsCursor {
+    revision: AuthorizationRevision,
+    last_id: String,
+    tenant: TenantId,
+    resource: EntityRef,
+    permission: Name,
+    subject_type: Name,
+    wildcard: bool,
+}
+
+impl ListSubjectsCursor {
+    /// Creates a cursor bound to one exact inverse lookup.
+    pub fn new(
+        revision: AuthorizationRevision,
+        last_id: impl Into<String>,
+        tenant: TenantId,
+        resource: EntityRef,
+        permission: impl Into<String>,
+        subject_type: impl Into<String>,
+        wildcard: bool,
+    ) -> Result<Self, InputError> {
+        Ok(Self {
+            revision,
+            last_id: last_id.into(),
+            tenant,
+            resource,
+            permission: Name::new(permission.into())?,
+            subject_type: Name::new(subject_type.into())?,
+            wildcard,
+        })
+    }
+
+    /// Returns the exact snapshot revision.
+    #[must_use]
+    pub const fn revision(&self) -> AuthorizationRevision {
+        self.revision
+    }
+
+    /// Returns the final identifier from the previous page.
+    #[must_use]
+    pub fn last_id(&self) -> &str {
+        &self.last_id
+    }
+
+    /// Returns the tenant bound to the cursor.
+    #[must_use]
+    pub const fn tenant(&self) -> &TenantId {
+        &self.tenant
+    }
+
+    /// Returns the resource bound to the cursor.
+    #[must_use]
+    pub const fn resource(&self) -> &EntityRef {
+        &self.resource
+    }
+
+    /// Returns the permission bound to the cursor.
+    #[must_use]
+    pub const fn permission(&self) -> &Name {
+        &self.permission
+    }
+
+    /// Returns the subject type bound to the cursor.
+    #[must_use]
+    pub const fn subject_type(&self) -> &Name {
+        &self.subject_type
+    }
+
+    /// Returns whether this cursor pages wildcard exclusions.
+    #[must_use]
+    pub const fn wildcard(&self) -> bool {
+        self.wildcard
+    }
+}
+
+/// Validated inverse permission lookup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListSubjectsRequest {
+    tenant: TenantId,
+    resource: EntityRef,
+    permission: Name,
+    subject_type: Name,
+    page_size: usize,
+    cursor: Option<ListSubjectsCursor>,
+    context: RequestContext,
+    contextual_tuples: Vec<RelationshipTuple>,
+}
+
+impl ListSubjectsRequest {
+    /// Creates a paged inverse permission lookup.
+    pub fn new(
+        tenant: TenantId,
+        resource: EntityRef,
+        permission: impl Into<String>,
+        subject_type: impl Into<String>,
+        page_size: usize,
+        cursor: Option<ListSubjectsCursor>,
+    ) -> Result<Self, InputError> {
+        if resource.relation().is_some() || resource.is_wildcard() {
+            return Err(InputError::new(
+                InputErrorKind::InvalidResource,
+                "a listSubjects resource must be concrete",
+            ));
+        }
+        if page_size == 0 {
+            return Err(InputError::new(
+                InputErrorKind::InvalidEntityId,
+                "listSubjects page size must be greater than zero",
+            ));
+        }
+        Ok(Self {
+            tenant,
+            resource,
+            permission: Name::new(permission.into())?,
+            subject_type: Name::new(subject_type.into())?,
+            page_size,
+            cursor,
+            context: RequestContext::new(),
+            contextual_tuples: Vec::new(),
+        })
+    }
+
+    /// Replaces request-scoped boolean context.
+    #[must_use]
+    pub fn with_context(mut self, context: RequestContext) -> Self {
+        self.context = context;
+        self
+    }
+
+    /// Replaces bounded request-scoped relationship tuples.
+    #[must_use]
+    pub fn with_contextual_tuples(mut self, tuples: Vec<RelationshipTuple>) -> Self {
+        self.contextual_tuples = tuples;
+        self
+    }
+}
+
+/// One deterministic page of concrete subjects or wildcard exclusions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListSubjectsPage {
+    wildcard: bool,
+    subjects: Vec<EntityRef>,
+    next_cursor: Option<ListSubjectsCursor>,
+    revision: AuthorizationRevision,
+}
+
+impl ListSubjectsPage {
+    /// Returns whether the listed subjects are exclusions from a wildcard grant.
+    #[must_use]
+    pub const fn wildcard(&self) -> bool {
+        self.wildcard
+    }
+
+    /// Returns concrete subjects, or exclusions when `wildcard` is true.
+    #[must_use]
+    pub fn subjects(&self) -> &[EntityRef] {
+        &self.subjects
+    }
+
+    /// Returns the next snapshot-bound cursor.
+    #[must_use]
+    pub const fn next_cursor(&self) -> Option<&ListSubjectsCursor> {
+        self.next_cursor.as_ref()
+    }
+
+    /// Returns the exact snapshot revision.
     #[must_use]
     pub const fn revision(&self) -> AuthorizationRevision {
         self.revision
@@ -391,8 +657,10 @@ impl<'model> Evaluator<'model> {
         request: &CheckRequest,
         snapshot: &dyn RelationshipSnapshot,
     ) -> Result<Decision, EvaluationError> {
+        self.validate_contextual(request.tenant(), request.contextual_tuples())?;
+        let snapshot = ContextualSnapshot::new(snapshot, request.contextual_tuples());
         let mut state = EvaluationState::new(self.limits);
-        let partial = self.evaluate_snapshot(request, snapshot, &mut state)?;
+        let partial = self.evaluate_snapshot(request, &snapshot, &mut state)?;
         Ok(Decision {
             outcome: partial.outcome,
             revision: snapshot.revision(),
@@ -426,13 +694,43 @@ impl<'model> Evaluator<'model> {
         &self,
         requests: &[CheckRequest],
         revision: AuthorizationRevision,
-    ) -> Result<Vec<Decision>, EvaluationError> {
+    ) -> Result<Vec<BatchResult>, EvaluationError> {
         self.validate_revision(revision)?;
         let snapshot = self.store.snapshot(revision)?;
-        requests
+        Ok(requests
             .iter()
-            .map(|request| self.check_snapshot(request, snapshot.as_ref()))
-            .collect()
+            .map(|request| BatchResult {
+                correlation_id: request.correlation_id.clone(),
+                result: self.check_snapshot(request, snapshot.as_ref()),
+            })
+            .collect())
+    }
+
+    /// Runs a user-owned assertion corpus against one exact revision.
+    pub fn run_assertions(
+        &self,
+        assertions: &[crate::ModelAssertion],
+        revision: AuthorizationRevision,
+    ) -> Result<crate::AssertionReport, EvaluationError> {
+        self.validate_revision(revision)?;
+        let snapshot = self.store.snapshot(revision)?;
+        let mut failures = Vec::new();
+        for assertion in assertions {
+            let actual = self
+                .check_snapshot(assertion.request(), snapshot.as_ref())?
+                .outcome();
+            if actual != assertion.expected() {
+                failures.push(crate::AssertionFailure {
+                    line: assertion.line(),
+                    expected: assertion.expected(),
+                    actual,
+                });
+            }
+        }
+        Ok(crate::AssertionReport {
+            checked: assertions.len(),
+            failures,
+        })
     }
 
     /// Lists visible resources from bounded reverse-index candidates at one snapshot.
@@ -443,6 +741,8 @@ impl<'model> Evaluator<'model> {
     ) -> Result<ListPage, EvaluationError> {
         self.validate_revision(revision)?;
         let snapshot = self.store.snapshot(revision)?;
+        self.validate_contextual(&request.tenant, &request.contextual_tuples)?;
+        let snapshot = ContextualSnapshot::new(snapshot.as_ref(), &request.contextual_tuples);
         if request.page_size > self.limits.max_page_size {
             return Err(EvaluationError::new(
                 EvaluationErrorKind::BudgetExceeded,
@@ -494,8 +794,7 @@ impl<'model> Evaluator<'model> {
                 )
             })?;
 
-        let mut planner =
-            CandidatePlanner::new(self.model, snapshot.as_ref(), request, self.limits);
+        let mut planner = CandidatePlanner::new(self.model, &snapshot, request, self.limits);
         let mut resources: Vec<EntityRef> =
             match planner.expression(&request.object_type, expression)? {
                 Candidates::Indexed(resources) => resources.into_iter().collect(),
@@ -530,9 +829,11 @@ impl<'model> Evaluator<'model> {
                 permission: request.permission.clone(),
                 resource,
                 context: request.context.clone(),
+                contextual_tuples: request.contextual_tuples.clone(),
+                correlation_id: None,
             };
             if self
-                .evaluate_snapshot(&check, snapshot.as_ref(), &mut state)?
+                .evaluate_snapshot(&check, &snapshot, &mut state)?
                 .outcome
                 == Outcome::Allow
             {
@@ -563,6 +864,140 @@ impl<'model> Evaluator<'model> {
             next_cursor,
             revision,
         })
+    }
+
+    /// Lists concrete subjects, or wildcard exclusions, for one permission.
+    pub fn list_subjects(
+        &self,
+        request: &ListSubjectsRequest,
+        revision: AuthorizationRevision,
+    ) -> Result<ListSubjectsPage, EvaluationError> {
+        self.validate_revision(revision)?;
+        if request.page_size > self.limits.max_page_size {
+            return Err(EvaluationError::new(
+                EvaluationErrorKind::BudgetExceeded,
+                format!(
+                    "page size {} exceeds limit {}",
+                    request.page_size, self.limits.max_page_size
+                ),
+            ));
+        }
+        if !self.model.types().contains_key(&request.subject_type) {
+            return Err(EvaluationError::new(
+                EvaluationErrorKind::InvalidRequest,
+                format!("unknown subject type `{}`", request.subject_type),
+            ));
+        }
+        let resource_type = self
+            .model
+            .types()
+            .get(request.resource.kind())
+            .ok_or_else(|| {
+                EvaluationError::new(
+                    EvaluationErrorKind::InvalidRequest,
+                    format!("unknown resource type `{}`", request.resource.kind()),
+                )
+            })?;
+        if !resource_type
+            .permissions()
+            .contains_key(&request.permission)
+        {
+            return Err(EvaluationError::new(
+                EvaluationErrorKind::InvalidRequest,
+                format!(
+                    "unknown permission `{}.{}`",
+                    request.resource.kind(),
+                    request.permission
+                ),
+            ));
+        }
+        if request.cursor.as_ref().is_some_and(|cursor| {
+            cursor.revision != revision
+                || cursor.tenant != request.tenant
+                || cursor.resource != request.resource
+                || cursor.permission != request.permission
+                || cursor.subject_type != request.subject_type
+        }) {
+            return Err(EvaluationError::new(
+                EvaluationErrorKind::InvalidRequest,
+                "listSubjects cursor belongs to a different query",
+            ));
+        }
+
+        let snapshot = self.store.snapshot(revision)?;
+        self.validate_contextual(&request.tenant, &request.contextual_tuples)?;
+        let snapshot = ContextualSnapshot::new(snapshot.as_ref(), &request.contextual_tuples);
+        let mut planner = SubjectPlanner::new(self.model, &snapshot, request, self.limits);
+        let candidates = planner.named(&request.resource, &request.permission, 0)?;
+        let (wildcard, subjects) = candidates.into_page_values();
+        if request
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.wildcard != wildcard)
+        {
+            return Err(EvaluationError::new(
+                EvaluationErrorKind::InvalidRequest,
+                "listSubjects cursor mode does not match the result",
+            ));
+        }
+        let mut subjects = subjects
+            .into_iter()
+            .filter(|subject| {
+                request
+                    .cursor
+                    .as_ref()
+                    .is_none_or(|cursor| subject.id() > cursor.last_id.as_str())
+            })
+            .take(request.page_size.saturating_add(1))
+            .collect::<Vec<_>>();
+        let has_more = subjects.len() > request.page_size;
+        subjects.truncate(request.page_size);
+        let next_cursor = has_more.then(|| {
+            subjects.last().map(|subject| ListSubjectsCursor {
+                revision,
+                last_id: subject.id().to_owned(),
+                tenant: request.tenant.clone(),
+                resource: request.resource.clone(),
+                permission: request.permission.clone(),
+                subject_type: request.subject_type.clone(),
+                wildcard,
+            })
+        });
+        Ok(ListSubjectsPage {
+            wildcard,
+            subjects,
+            next_cursor: next_cursor.flatten(),
+            revision,
+        })
+    }
+
+    fn validate_contextual(
+        &self,
+        tenant: &TenantId,
+        tuples: &[RelationshipTuple],
+    ) -> Result<(), EvaluationError> {
+        if tuples.len() > self.limits.max_contextual_tuples {
+            return Err(EvaluationError::new(
+                EvaluationErrorKind::BudgetExceeded,
+                format!(
+                    "contextual tuple count {} exceeds limit {}",
+                    tuples.len(),
+                    self.limits.max_contextual_tuples
+                ),
+            ));
+        }
+        for tuple in tuples {
+            if tuple.tenant() != tenant {
+                return Err(EvaluationError::new(
+                    EvaluationErrorKind::InvalidRequest,
+                    "contextual tuple belongs to a different tenant",
+                ));
+            }
+            self.model.validate_tuple(tuple).map_err(|error| {
+                EvaluationError::new(EvaluationErrorKind::InvalidRequest, error.to_string())
+            })?;
+        }
+        Ok(())
     }
 
     fn validate_revision(&self, revision: AuthorizationRevision) -> Result<(), EvaluationError> {
@@ -816,7 +1251,11 @@ impl<'model> Evaluator<'model> {
             {
                 continue;
             }
-            if tuple.subject().relation().is_none() && tuple.subject() == request.subject() {
+            if tuple.subject().relation().is_none()
+                && (tuple.subject() == request.subject()
+                    || (tuple.subject().is_wildcard()
+                        && tuple.subject().kind() == request.subject().kind()))
+            {
                 return Ok(PartialDecision::allow(state.single_witness(tuple)));
             }
             if let Some(subject_relation) = tuple.subject().relation() {
@@ -1217,6 +1656,317 @@ impl<'a> CandidatePlanner<'a> {
 
 fn matches_shape(subject: &EntityRef, shape: &SubjectType) -> bool {
     subject.kind() == shape.kind() && subject.relation() == shape.relation()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SubjectCandidates {
+    Finite(BTreeSet<EntityRef>),
+    Wildcard(BTreeSet<EntityRef>),
+}
+
+impl SubjectCandidates {
+    fn empty() -> Self {
+        Self::Finite(BTreeSet::new())
+    }
+
+    fn one(subject: EntityRef) -> Self {
+        Self::Finite(BTreeSet::from([subject]))
+    }
+
+    fn wildcard() -> Self {
+        Self::Wildcard(BTreeSet::new())
+    }
+
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Finite(mut left), Self::Finite(right)) => {
+                left.extend(right);
+                Self::Finite(left)
+            }
+            (Self::Wildcard(mut excluded), Self::Finite(included))
+            | (Self::Finite(included), Self::Wildcard(mut excluded)) => {
+                excluded.retain(|subject| !included.contains(subject));
+                Self::Wildcard(excluded)
+            }
+            (Self::Wildcard(mut left), Self::Wildcard(right)) => {
+                left.retain(|subject| right.contains(subject));
+                Self::Wildcard(left)
+            }
+        }
+    }
+
+    fn intersection(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Finite(mut left), Self::Finite(right)) => {
+                left.retain(|subject| right.contains(subject));
+                Self::Finite(left)
+            }
+            (Self::Finite(mut included), Self::Wildcard(excluded))
+            | (Self::Wildcard(excluded), Self::Finite(mut included)) => {
+                included.retain(|subject| !excluded.contains(subject));
+                Self::Finite(included)
+            }
+            (Self::Wildcard(mut left), Self::Wildcard(right)) => {
+                left.extend(right);
+                Self::Wildcard(left)
+            }
+        }
+    }
+
+    fn exclude(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Finite(mut left), Self::Finite(right)) => {
+                left.retain(|subject| !right.contains(subject));
+                Self::Finite(left)
+            }
+            (Self::Finite(mut included), Self::Wildcard(excluded)) => {
+                included.retain(|subject| excluded.contains(subject));
+                Self::Finite(included)
+            }
+            (Self::Wildcard(mut excluded), Self::Finite(right)) => {
+                excluded.extend(right);
+                Self::Wildcard(excluded)
+            }
+            (Self::Wildcard(left), Self::Wildcard(mut right)) => {
+                right.retain(|subject| !left.contains(subject));
+                Self::Finite(right)
+            }
+        }
+    }
+
+    fn into_page_values(self) -> (bool, BTreeSet<EntityRef>) {
+        match self {
+            Self::Finite(subjects) => (false, subjects),
+            Self::Wildcard(exclusions) => (true, exclusions),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct SubjectPlanKey {
+    resource: EntityRef,
+    name: Name,
+}
+
+struct SubjectPlanner<'a> {
+    model: &'a AuthIr,
+    snapshot: &'a dyn RelationshipSnapshot,
+    request: &'a ListSubjectsRequest,
+    limits: EvaluationLimits,
+    visiting: BTreeSet<SubjectPlanKey>,
+    work: usize,
+}
+
+impl<'a> SubjectPlanner<'a> {
+    fn new(
+        model: &'a AuthIr,
+        snapshot: &'a dyn RelationshipSnapshot,
+        request: &'a ListSubjectsRequest,
+        limits: EvaluationLimits,
+    ) -> Self {
+        Self {
+            model,
+            snapshot,
+            request,
+            limits,
+            visiting: BTreeSet::new(),
+            work: 0,
+        }
+    }
+
+    fn enter(&self, depth: usize) -> Result<(), EvaluationError> {
+        if depth > self.limits.max_depth {
+            Err(EvaluationError::new(
+                EvaluationErrorKind::BudgetExceeded,
+                "listSubjects traversal exceeds the configured depth limit",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn consume(&mut self) -> Result<(), EvaluationError> {
+        if self.work >= self.limits.max_work {
+            return Err(EvaluationError::new(
+                EvaluationErrorKind::BudgetExceeded,
+                "listSubjects exceeds the configured work limit",
+            ));
+        }
+        self.work += 1;
+        Ok(())
+    }
+
+    fn named(
+        &mut self,
+        resource: &EntityRef,
+        name: &Name,
+        depth: usize,
+    ) -> Result<SubjectCandidates, EvaluationError> {
+        self.enter(depth)?;
+        let entity_type = self.model.types().get(resource.kind()).ok_or_else(|| {
+            EvaluationError::new(
+                EvaluationErrorKind::InvalidRequest,
+                format!("unknown traversed type `{}`", resource.kind()),
+            )
+        })?;
+        let key = SubjectPlanKey {
+            resource: resource.clone(),
+            name: name.clone(),
+        };
+        if !self.visiting.insert(key.clone()) {
+            return Ok(SubjectCandidates::empty());
+        }
+        let result = if entity_type.relations().contains_key(name) {
+            self.relation(resource, name, depth)
+        } else if let Some(expression) = entity_type.permissions().get(name) {
+            self.expression(resource, expression, depth + 1)
+        } else {
+            Err(EvaluationError::new(
+                EvaluationErrorKind::InvalidRequest,
+                format!("unknown symbol `{}.{name}`", resource.kind()),
+            ))
+        };
+        self.visiting.remove(&key);
+        result
+    }
+
+    fn expression(
+        &mut self,
+        resource: &EntityRef,
+        expression: &IrExpression,
+        depth: usize,
+    ) -> Result<SubjectCandidates, EvaluationError> {
+        self.enter(depth)?;
+        match expression {
+            IrExpression::Relation(name) | IrExpression::Permission(name) => {
+                self.named(resource, name, depth)
+            }
+            IrExpression::Condition { name, .. } => {
+                let condition = self.model.conditions().get(name).ok_or_else(|| {
+                    EvaluationError::new(
+                        EvaluationErrorKind::InvalidRequest,
+                        format!("compiled condition `{name}` is unavailable"),
+                    )
+                })?;
+                match self.request.context.get(condition.field()) {
+                    Some(value) if value == condition.expected() => {
+                        Ok(SubjectCandidates::wildcard())
+                    }
+                    Some(_) => Ok(SubjectCandidates::empty()),
+                    None => Err(EvaluationError::new(
+                        EvaluationErrorKind::InvalidRequest,
+                        format!(
+                            "listSubjects requires context field `{}`",
+                            condition.field()
+                        ),
+                    )),
+                }
+            }
+            IrExpression::TraverseRelation { relation, target }
+            | IrExpression::TraversePermission { relation, target } => {
+                self.traversal(resource, relation, target, depth)
+            }
+            IrExpression::Union(children) => {
+                let mut candidates = SubjectCandidates::empty();
+                for child in children {
+                    candidates = candidates.union(self.expression(resource, child, depth + 1)?);
+                }
+                Ok(candidates)
+            }
+            IrExpression::Intersection(children) => {
+                let mut children = children.iter();
+                let Some(first) = children.next() else {
+                    return Ok(SubjectCandidates::empty());
+                };
+                let mut candidates = self.expression(resource, first, depth + 1)?;
+                for child in children {
+                    candidates =
+                        candidates.intersection(self.expression(resource, child, depth + 1)?);
+                }
+                Ok(candidates)
+            }
+            IrExpression::Exclusion(base, subtract) => Ok(self
+                .expression(resource, base, depth + 1)?
+                .exclude(self.expression(resource, subtract, depth + 1)?)),
+        }
+    }
+
+    fn relation(
+        &mut self,
+        resource: &EntityRef,
+        relation: &Name,
+        depth: usize,
+    ) -> Result<SubjectCandidates, EvaluationError> {
+        let remaining = self.limits.max_work.saturating_sub(self.work);
+        let mut tuples = self.snapshot.read_relation(
+            &self.request.tenant,
+            resource,
+            relation,
+            remaining.saturating_add(1),
+        )?;
+        if tuples.len() > remaining {
+            return Err(EvaluationError::new(
+                EvaluationErrorKind::BudgetExceeded,
+                "listSubjects relation fanout exceeds the configured work limit",
+            ));
+        }
+        tuples.sort();
+        let mut candidates = SubjectCandidates::empty();
+        for tuple in tuples {
+            self.consume()?;
+            if tuple.tenant() != &self.request.tenant
+                || tuple.resource() != resource
+                || tuple.relation() != relation
+            {
+                continue;
+            }
+            if let Some(subject_relation) = tuple.subject().relation() {
+                candidates = candidates.union(self.named(
+                    &tuple.subject().without_relation(),
+                    subject_relation,
+                    depth + 1,
+                )?);
+            } else if tuple.subject().kind() == &self.request.subject_type {
+                candidates = candidates.union(if tuple.subject().is_wildcard() {
+                    SubjectCandidates::wildcard()
+                } else {
+                    SubjectCandidates::one(tuple.subject().clone())
+                });
+            }
+        }
+        Ok(candidates)
+    }
+
+    fn traversal(
+        &mut self,
+        resource: &EntityRef,
+        relation: &Name,
+        target: &Name,
+        depth: usize,
+    ) -> Result<SubjectCandidates, EvaluationError> {
+        let remaining = self.limits.max_work.saturating_sub(self.work);
+        let mut tuples = self.snapshot.read_relation(
+            &self.request.tenant,
+            resource,
+            relation,
+            remaining.saturating_add(1),
+        )?;
+        if tuples.len() > remaining {
+            return Err(EvaluationError::new(
+                EvaluationErrorKind::BudgetExceeded,
+                "listSubjects traversal fanout exceeds the configured work limit",
+            ));
+        }
+        tuples.sort();
+        let mut candidates = SubjectCandidates::empty();
+        for tuple in tuples {
+            self.consume()?;
+            if tuple.subject().relation().is_none() {
+                candidates = candidates.union(self.named(tuple.subject(), target, depth + 1)?);
+            }
+        }
+        Ok(candidates)
+    }
 }
 
 struct EvaluationState {

@@ -1,4 +1,6 @@
 use std::error::Error;
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,9 +10,9 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use weave_core::{
     AuthIr, AuthorizationRevision, CheckRequest, EntityRef, EvaluationError, EvaluationLimits,
-    Evaluator, InputErrorKind, ListObjectsRequest, MemoryStore, Mutation, Name, Outcome,
-    RelationshipFilter, RelationshipReader, RelationshipSnapshot, RelationshipTuple, Revision,
-    TenantId, compile_model,
+    Evaluator, InputErrorKind, ListObjectsRequest, ListSubjectsRequest, MemoryStore, Mutation,
+    Name, Outcome, RelationshipFilter, RelationshipReader, RelationshipSnapshot, RelationshipTuple,
+    Revision, TenantId, compile_model,
 };
 use weave_lmdb::{LmdbError, LmdbOptions, LmdbStore};
 
@@ -28,6 +30,25 @@ type document {
   relation viewer: user | group#member
   relation blocked: user
   permission view = (viewer | parent->view) - blocked
+}
+"#;
+
+const MODEL_V2: &str = r#"
+schema v1
+model durable_v2
+type user
+type group { relation member: user | group#member }
+type folder {
+  relation parent: folder
+  relation viewer: user | group#member
+  permission view = viewer | parent->view
+}
+type document {
+  relation parent: folder
+  relation viewer: user | group#member
+  relation blocked: user
+  permission view = (viewer | parent->view) - blocked
+  permission inspect = viewer
 }
 "#;
 
@@ -125,8 +146,16 @@ fn model_activation_preserves_old_pairs_and_rejects_forged_pairs() -> Result<(),
         store.write(&old_model, &[Mutation::Touch(relationship)])?
     };
 
-    let store = LmdbStore::open(directory.path(), &new_model)?;
-    let new_revision = store.latest_revision()?;
+    assert!(matches!(
+        LmdbStore::open(directory.path(), &new_model),
+        Err(LmdbError::ModelMismatch)
+    ));
+    let store = LmdbStore::open(directory.path(), &old_model)?;
+    let report = store.activation_dry_run(&new_model)?;
+    assert_eq!(report.checked_shapes, 1);
+    assert_eq!(report.checked_tuples, 1);
+    assert_eq!(report.incompatible_tuples, 0);
+    let new_revision = store.activate_model(&new_model, old_revision)?;
     assert_ne!(old_revision.model(), new_revision.model());
     assert_eq!(
         new_revision.relationships(),
@@ -155,6 +184,50 @@ fn model_activation_preserves_old_pairs_and_rejects_forged_pairs() -> Result<(),
         .err()
         .ok_or("forged model/data pair was accepted")?;
     assert_eq!(error.kind(), weave_core::EvaluationErrorKind::ModelMismatch);
+    drop(store);
+    assert!(matches!(
+        LmdbStore::open(directory.path(), &old_model),
+        Err(LmdbError::ModelMismatch)
+    ));
+    assert!(LmdbStore::open(directory.path(), &new_model).is_ok());
+    Ok(())
+}
+
+#[test]
+fn concurrent_model_activation_has_one_cas_winner() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let old_model = compile_model(MODEL)?;
+    let first = compile_model(&MODEL.replace("durable_v1", "candidate_a"))?;
+    let second = compile_model(&MODEL.replace("durable_v1", "candidate_b"))?;
+    let store = Arc::new(LmdbStore::open(directory.path(), &old_model)?);
+    let expected = store.latest_revision()?;
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let mut handles = Vec::new();
+    for candidate in [first.clone(), second.clone()] {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            store.activate_model(&candidate, expected)
+        }));
+    }
+    barrier.wait();
+    let results = handles
+        .into_iter()
+        .map(|handle| handle.join().map_err(|_| "activation thread panicked"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Err(LmdbError::RevisionConflict { .. })))
+            .count(),
+        1
+    );
+    let latest = store.latest_revision()?;
+    assert!(latest.model() == first.id() || latest.model() == second.id());
+    assert!(store.model_at_revision(expected).is_ok());
+    assert!(store.model_at_revision(latest).is_ok());
     Ok(())
 }
 
@@ -211,8 +284,16 @@ fn evaluates_nested_groups_traversal_exclusions_and_batch_from_one_snapshot()
         CheckRequest::new(tenant, alice, "view", entity("document", "secret")?)?,
     ];
     let decisions = evaluator.batch_check(&requests, revision)?;
-    assert_eq!(decisions[0].outcome(), Outcome::Allow);
-    assert_eq!(decisions[1].outcome(), Outcome::Deny);
+    let report = decisions[0]
+        .result()
+        .as_ref()
+        .map_err(|error| Box::new(error.clone()) as Box<dyn Error>)?;
+    let secret = decisions[1]
+        .result()
+        .as_ref()
+        .map_err(|error| Box::new(error.clone()) as Box<dyn Error>)?;
+    assert_eq!(report.outcome(), Outcome::Allow);
+    assert_eq!(secret.outcome(), Outcome::Deny);
     Ok(())
 }
 
@@ -271,6 +352,134 @@ fn memory_and_lmdb_have_exact_revision_conformance() -> Result<(), Box<dyn Error
         let lmdb_page = Evaluator::new(&model, &lmdb, EvaluationLimits::default())
             .list_objects(&list, revision)?;
         assert_eq!(lmdb_page.objects(), memory_page.objects());
+    }
+    Ok(())
+}
+
+#[test]
+fn randomized_state_machine_matches_memory_across_tenants_and_inverse_queries()
+-> Result<(), Box<dyn Error>> {
+    for seed in 1_u64..=16 {
+        let directory = TempDir::new()?;
+        let model = compile_model(MODEL)?;
+        let memory = MemoryStore::new(&model);
+        let lmdb = LmdbStore::open(directory.path(), &model)?;
+        let mut state = seed;
+
+        for step in 0..200 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let tenant = TenantId::new(if state & 1 == 0 { "acme" } else { "beta" })?;
+            let user_id = format!("u{}", (state >> 1) % 8);
+            let resource_id = format!("d{}", (state >> 4) % 8);
+            let relationship = match (state >> 8) % 6 {
+                0 => tuple(
+                    &tenant,
+                    "document",
+                    &resource_id,
+                    "viewer",
+                    entity("user", &user_id)?,
+                )?,
+                1 => tuple(
+                    &tenant,
+                    "document",
+                    &resource_id,
+                    "blocked",
+                    entity("user", &user_id)?,
+                )?,
+                2 => tuple(
+                    &tenant,
+                    "document",
+                    &resource_id,
+                    "viewer",
+                    EntityRef::wildcard("user")?,
+                )?,
+                3 => tuple(
+                    &tenant,
+                    "group",
+                    &format!("g{}", (state >> 12) % 4),
+                    "member",
+                    entity("user", &user_id)?,
+                )?,
+                4 => tuple(
+                    &tenant,
+                    "group",
+                    &format!("g{}", (state >> 12) % 4),
+                    "member",
+                    EntityRef::subject_set("group", format!("g{}", (state >> 16) % 4), "member")?,
+                )?,
+                _ => tuple(
+                    &tenant,
+                    "folder",
+                    &format!("f{}", (state >> 12) % 4),
+                    "viewer",
+                    entity("user", &user_id)?,
+                )?,
+            };
+            let mutation = if state & (1 << 20) == 0 {
+                Mutation::Touch(relationship)
+            } else {
+                Mutation::Delete(relationship)
+            };
+            let memory_revision = memory.write(&model, std::slice::from_ref(&mutation))?;
+            let lmdb_revision = lmdb.write(&model, &[mutation])?;
+            assert_eq!(memory_revision, lmdb_revision, "seed={seed}, step={step}");
+
+            if step % 10 != 0 {
+                continue;
+            }
+            for tenant_name in ["acme", "beta"] {
+                let tenant = TenantId::new(tenant_name)?;
+                for user_id in ["u0", "u3", "u7"] {
+                    let request = CheckRequest::new(
+                        tenant.clone(),
+                        entity("user", user_id)?,
+                        "view",
+                        entity("document", "d0")?,
+                    )?;
+                    let memory_evaluator =
+                        Evaluator::new(&model, &memory, EvaluationLimits::default());
+                    let lmdb_evaluator = Evaluator::new(&model, &lmdb, EvaluationLimits::default());
+                    assert_eq!(
+                        memory_evaluator.check(&request, memory_revision)?.outcome(),
+                        lmdb_evaluator.check(&request, lmdb_revision)?.outcome(),
+                        "seed={seed}, step={step}, tenant={tenant_name}, user={user_id}"
+                    );
+
+                    let objects = ListObjectsRequest::new(
+                        tenant.clone(),
+                        entity("user", user_id)?,
+                        "view",
+                        "document",
+                        32,
+                        None,
+                    )?;
+                    assert_eq!(
+                        memory_evaluator
+                            .list_objects(&objects, memory_revision)?
+                            .objects(),
+                        lmdb_evaluator
+                            .list_objects(&objects, lmdb_revision)?
+                            .objects()
+                    );
+                }
+                let subjects = ListSubjectsRequest::new(
+                    tenant,
+                    entity("document", "d0")?,
+                    "view",
+                    "user",
+                    32,
+                    None,
+                )?;
+                let memory_page = Evaluator::new(&model, &memory, EvaluationLimits::default())
+                    .list_subjects(&subjects, memory_revision)?;
+                let lmdb_page = Evaluator::new(&model, &lmdb, EvaluationLimits::default())
+                    .list_subjects(&subjects, lmdb_revision)?;
+                assert_eq!(memory_page.wildcard(), lmdb_page.wildcard());
+                assert_eq!(memory_page.subjects(), lmdb_page.subjects());
+            }
+        }
     }
     Ok(())
 }
@@ -447,6 +656,31 @@ fn readers_and_writer_share_consistent_snapshots() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
+fn exhausted_reader_table_has_a_stable_error_category() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let model = compile_model(MODEL)?;
+    let store = Arc::new(LmdbStore::open_with_options(
+        directory.path(),
+        &model,
+        LmdbOptions::new().max_readers(1),
+    )?);
+    let revision = store.latest_revision()?;
+    let pinned = store.snapshot(revision)?;
+    let other = Arc::clone(&store);
+    let error = thread::spawn(move || other.latest_revision().err())
+        .join()
+        .map_err(|_| "reader thread panicked")?
+        .ok_or("second reader unexpectedly acquired a slot")?;
+    assert_eq!(
+        error.kind(),
+        weave_core::EvaluationErrorKind::ReadersExhausted
+    );
+    drop(pinned);
+    assert_eq!(store.clear_stale_readers()?, 0);
+    Ok(())
+}
+
+#[test]
 fn rejects_invalid_environment_options() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
     let model = compile_model(MODEL)?;
@@ -585,15 +819,145 @@ fn compact_backup_restores_exact_revisions() -> Result<(), Box<dyn Error>> {
     let deny = store.write(&model, &[Mutation::Delete(relationship)])?;
     store.backup(&backup_path)?;
 
-    let restored = LmdbStore::restore(&backup_path, &restore_path, &model, LmdbOptions::new())?;
+    let restored = LmdbStore::restore(&backup_path, &restore_path, LmdbOptions::new())?;
     assert_eq!(restored.latest_revision()?, deny);
     assert_eq!(decision(&restored, allow, "report")?, Outcome::Allow);
     assert_eq!(decision(&restored, deny, "report")?, Outcome::Deny);
     assert_eq!(restored.stats()?.live_tuples, 0);
+    assert!(restored.verify_integrity(true)?.healthy);
     assert!(matches!(
-        LmdbStore::restore(&backup_path, &restore_path, &model, LmdbOptions::new(),),
+        LmdbStore::restore(&backup_path, &restore_path, LmdbOptions::new()),
         Err(LmdbError::RestoreTargetNotEmpty)
     ));
+    Ok(())
+}
+
+#[test]
+fn released_schema_three_fixture_remains_readable() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let target = directory.path().join("restored");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/schema-v3.weavebackup");
+    let store = LmdbStore::restore(fixture, &target, LmdbOptions::new())?;
+    let revision = store.latest_revision()?;
+    let model = store.model(revision.model())?;
+    let request = CheckRequest::new(
+        TenantId::new("fixture")?,
+        entity("user", "alice")?,
+        "view",
+        entity("document", "readme")?,
+    )?;
+    assert_eq!(
+        Evaluator::new(&model, &store, EvaluationLimits::default())
+            .check(&request, revision)?
+            .outcome(),
+        Outcome::Allow
+    );
+    assert!(store.verify_integrity(true)?.healthy);
+    Ok(())
+}
+
+#[test]
+fn backup_rejects_overwrite_and_detects_corruption() -> Result<(), Box<dyn Error>> {
+    let source = TempDir::new()?;
+    let destination = TempDir::new()?;
+    let model = compile_model(MODEL)?;
+    let store = LmdbStore::open(source.path(), &model)?;
+    let backup = destination.path().join("weave.backup");
+    store.backup(&backup)?;
+    assert!(matches!(
+        store.backup(&backup),
+        Err(LmdbError::BackupDestinationExists)
+    ));
+    assert!(matches!(
+        store.backup(source.path().join("data.mdb")),
+        Err(LmdbError::UnsafeBackupDestination)
+    ));
+
+    let corrupted = destination.path().join("corrupted.backup");
+    std::fs::copy(&backup, &corrupted)?;
+    let mut file = OpenOptions::new().read(true).write(true).open(&corrupted)?;
+    file.seek(SeekFrom::End(-1))?;
+    let mut byte = [0_u8; 1];
+    file.read_exact(&mut byte)?;
+    byte[0] ^= 0xff;
+    file.seek(SeekFrom::End(-1))?;
+    file.write_all(&byte)?;
+    file.sync_all()?;
+    let target = destination.path().join("corrupt-restore");
+    assert!(matches!(
+        LmdbStore::restore(&corrupted, &target, LmdbOptions::new()),
+        Err(LmdbError::InvalidBackup(_))
+    ));
+    assert!(!target.exists());
+
+    let truncated = destination.path().join("truncated.backup");
+    let bytes = std::fs::read(&backup)?;
+    std::fs::write(&truncated, &bytes[..bytes.len() / 2])?;
+    let truncated_target = destination.path().join("truncated-restore");
+    assert!(matches!(
+        LmdbStore::restore(&truncated, &truncated_target, LmdbOptions::new()),
+        Err(LmdbError::InvalidBackup(_))
+    ));
+    assert!(!truncated_target.exists());
+    Ok(())
+}
+
+#[test]
+fn logical_export_is_portable_checksummed_and_atomic() -> Result<(), Box<dyn Error>> {
+    let source = tempfile::tempdir()?;
+    let artifacts = tempfile::tempdir()?;
+    let model = compile_model(MODEL)?;
+    let store = LmdbStore::open(source.path(), &model)?;
+    let tenant = TenantId::new("acme")?;
+    let revision = store.write(
+        &model,
+        &[
+            Mutation::Touch(tuple(
+                &tenant,
+                "document",
+                "report",
+                "viewer",
+                entity("user", "alice")?,
+            )?),
+            Mutation::Touch(tuple(
+                &tenant,
+                "document",
+                "draft",
+                "viewer",
+                entity("user", "bob")?,
+            )?),
+        ],
+    )?;
+    let export = artifacts.path().join("relationships.weave");
+    let manifest = store.export_logical(&export, Some(revision))?;
+    assert_eq!(manifest.revision, revision);
+    assert_eq!(manifest.tuples, 2);
+    assert!(matches!(
+        store.export_logical(&export, None),
+        Err(weave_lmdb::LmdbError::LogicalExportDestinationExists)
+    ));
+
+    let target = artifacts.path().join("imported");
+    let (imported, imported_manifest) =
+        LmdbStore::import_logical(&export, &target, LmdbOptions::new())?;
+    assert_eq!(imported_manifest, manifest);
+    let latest = imported.latest_revision()?;
+    assert_eq!(decision(&imported, latest, "report")?, Outcome::Allow);
+    assert!(imported.verify_integrity(true)?.healthy);
+
+    let corrupt = artifacts.path().join("corrupt.weave");
+    std::fs::copy(&export, &corrupt)?;
+    let mut bytes = std::fs::read(&corrupt)?;
+    let index = bytes.len().saturating_sub(1);
+    bytes[index] ^= 1;
+    std::fs::write(&corrupt, bytes)?;
+    let corrupt_target = artifacts.path().join("corrupt-target");
+    assert!(matches!(
+        LmdbStore::import_logical(&corrupt, &corrupt_target, LmdbOptions::new()),
+        Err(weave_lmdb::LmdbError::InvalidLogicalExport(_))
+    ));
+    assert!(!corrupt_target.exists());
     Ok(())
 }
 
@@ -849,6 +1213,94 @@ fn kill_during_commit_recovers_atomically() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn kill_points_preserve_activation_and_recovery_publication_contracts() -> Result<(), Box<dyn Error>>
+{
+    let old_model = compile_model(MODEL)?;
+    let new_model = compile_model(MODEL_V2)?;
+
+    for (point, expected) in [
+        ("activation-before-commit", old_model.id()),
+        ("activation-after-commit", new_model.id()),
+    ] {
+        let root = TempDir::new()?;
+        let store = LmdbStore::open(root.path(), &old_model)?;
+        store.sync()?;
+        drop(store);
+        let status = Command::new(std::env::current_exe()?)
+            .args(["--ignored", "--exact", "publication_kill_point_helper"])
+            .env("WEAVE_TEST_ACTION", "activate")
+            .env("WEAVE_TEST_STORE", root.path())
+            .env("WEAVE_TEST_KILL_POINT", point)
+            .status()?;
+        assert!(!status.success());
+        assert_eq!(
+            LmdbStore::inspect(root.path(), LmdbOptions::new())?.active_model,
+            Some(expected)
+        );
+    }
+
+    for operation in ["backup", "logical-export"] {
+        for phase in ["before-publish", "after-publish"] {
+            let root = TempDir::new()?;
+            let store_path = root.path().join("store");
+            let artifact = root.path().join("artifact");
+            let store = LmdbStore::open(&store_path, &old_model)?;
+            store.sync()?;
+            drop(store);
+            let point = format!("{operation}-{phase}");
+            let status = Command::new(std::env::current_exe()?)
+                .args(["--ignored", "--exact", "publication_kill_point_helper"])
+                .env("WEAVE_TEST_ACTION", operation)
+                .env("WEAVE_TEST_STORE", &store_path)
+                .env("WEAVE_TEST_ARTIFACT", &artifact)
+                .env("WEAVE_TEST_KILL_POINT", &point)
+                .status()?;
+            assert!(!status.success());
+            assert_eq!(artifact.exists(), phase == "after-publish");
+            if artifact.exists() && operation == "backup" {
+                let target = root.path().join("verified");
+                assert!(LmdbStore::restore(&artifact, target, LmdbOptions::new()).is_ok());
+            }
+            if artifact.exists() && operation == "logical-export" {
+                let target = root.path().join("verified");
+                assert!(LmdbStore::import_logical(&artifact, target, LmdbOptions::new()).is_ok());
+            }
+        }
+    }
+
+    for operation in ["restore", "logical-import"] {
+        for phase in ["before-publish", "after-publish"] {
+            let root = TempDir::new()?;
+            let store_path = root.path().join("store");
+            let artifact = root.path().join("artifact");
+            let target = root.path().join("target");
+            let store = LmdbStore::open(&store_path, &old_model)?;
+            if operation == "restore" {
+                store.backup(&artifact)?;
+            } else {
+                store.export_logical(&artifact, None)?;
+            }
+            drop(store);
+            let point = format!("{operation}-{phase}");
+            let status = Command::new(std::env::current_exe()?)
+                .args(["--ignored", "--exact", "publication_kill_point_helper"])
+                .env("WEAVE_TEST_ACTION", operation)
+                .env("WEAVE_TEST_ARTIFACT", &artifact)
+                .env("WEAVE_TEST_TARGET", &target)
+                .env("WEAVE_TEST_KILL_POINT", &point)
+                .status()?;
+            assert!(!status.success());
+            assert_eq!(target.exists(), phase == "after-publish");
+            if target.exists() {
+                let reopened = LmdbStore::open(&target, &old_model)?;
+                assert!(reopened.verify_integrity(true)?.healthy);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "subprocess helper for crash recovery"]
 fn crash_writer_helper() -> Result<(), Box<dyn Error>> {
     let path = std::env::var_os("WEAVE_LMDB_CRASH_PATH").ok_or("missing crash path")?;
@@ -913,6 +1365,48 @@ fn kill_writer_helper() -> Result<(), Box<dyn Error>> {
     store.write(&model, &mutations)?;
     thread::sleep(Duration::from_secs(30));
     Ok(())
+}
+
+#[test]
+#[ignore = "subprocess helper for publication kill points"]
+fn publication_kill_point_helper() -> Result<(), Box<dyn Error>> {
+    let action = std::env::var("WEAVE_TEST_ACTION")?;
+    let model = compile_model(MODEL)?;
+    match action.as_str() {
+        "activate" => {
+            let path = std::env::var_os("WEAVE_TEST_STORE").ok_or("missing store path")?;
+            let store = LmdbStore::open(path, &model)?;
+            let candidate = compile_model(MODEL_V2)?;
+            let latest = store.latest_revision()?;
+            store.activate_model(&candidate, latest)?;
+        }
+        "backup" => {
+            let path = std::env::var_os("WEAVE_TEST_STORE").ok_or("missing store path")?;
+            let artifact =
+                std::env::var_os("WEAVE_TEST_ARTIFACT").ok_or("missing artifact path")?;
+            LmdbStore::open(path, &model)?.backup(artifact)?;
+        }
+        "logical-export" => {
+            let path = std::env::var_os("WEAVE_TEST_STORE").ok_or("missing store path")?;
+            let artifact =
+                std::env::var_os("WEAVE_TEST_ARTIFACT").ok_or("missing artifact path")?;
+            LmdbStore::open(path, &model)?.export_logical(artifact, None)?;
+        }
+        "restore" => {
+            let artifact =
+                std::env::var_os("WEAVE_TEST_ARTIFACT").ok_or("missing artifact path")?;
+            let target = std::env::var_os("WEAVE_TEST_TARGET").ok_or("missing target path")?;
+            LmdbStore::restore(artifact, target, LmdbOptions::new())?;
+        }
+        "logical-import" => {
+            let artifact =
+                std::env::var_os("WEAVE_TEST_ARTIFACT").ok_or("missing artifact path")?;
+            let target = std::env::var_os("WEAVE_TEST_TARGET").ok_or("missing target path")?;
+            LmdbStore::import_logical(artifact, target, LmdbOptions::new())?;
+        }
+        _ => return Err("unknown publication action".into()),
+    }
+    Err("kill point did not terminate the helper".into())
 }
 
 struct CountingStore {

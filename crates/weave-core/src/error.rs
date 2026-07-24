@@ -118,6 +118,8 @@ pub enum InputErrorKind {
     InvalidSubjectType,
     /// An authorization revision token is malformed.
     InvalidRevision,
+    /// A user-owned model assertion is malformed.
+    InvalidAssertion,
 }
 
 /// Safe validation failure for entities, tenants, tuples, and requests.
@@ -171,6 +173,18 @@ pub enum EvaluationErrorKind {
     UnindexedList,
     /// The relationship source failed.
     StoreUnavailable,
+    /// The backend has no remaining capacity.
+    StorageCapacity,
+    /// The backend has no free reader slots.
+    ReadersExhausted,
+    /// The backend map changed and this handle must be reopened.
+    ReopenRequired,
+    /// Durable store bytes or indexes are corrupt.
+    CorruptStore,
+    /// Durable storage format is incompatible.
+    IncompatibleStore,
+    /// Filesystem permissions rejected storage access.
+    PermissionDenied,
 }
 
 /// Safe failure returned when a decision cannot be completely evaluated.
@@ -191,6 +205,41 @@ impl EvaluationError {
     /// Creates a storage failure without exposing backend-specific internals.
     pub fn store_unavailable(message: impl Into<String>) -> Self {
         Self::new(EvaluationErrorKind::StoreUnavailable, message)
+    }
+
+    /// Creates an invalid-request failure at a storage boundary.
+    pub fn invalid_request(message: impl Into<String>) -> Self {
+        Self::new(EvaluationErrorKind::InvalidRequest, message)
+    }
+
+    /// Creates a capacity exhaustion failure.
+    pub fn storage_capacity(message: impl Into<String>) -> Self {
+        Self::new(EvaluationErrorKind::StorageCapacity, message)
+    }
+
+    /// Creates a reader-slot exhaustion failure.
+    pub fn readers_exhausted(message: impl Into<String>) -> Self {
+        Self::new(EvaluationErrorKind::ReadersExhausted, message)
+    }
+
+    /// Creates a failure requiring the current backend handle to reopen.
+    pub fn reopen_required(message: impl Into<String>) -> Self {
+        Self::new(EvaluationErrorKind::ReopenRequired, message)
+    }
+
+    /// Creates a durable corruption failure.
+    pub fn corrupt_store(message: impl Into<String>) -> Self {
+        Self::new(EvaluationErrorKind::CorruptStore, message)
+    }
+
+    /// Creates a storage-format incompatibility failure.
+    pub fn incompatible_store(message: impl Into<String>) -> Self {
+        Self::new(EvaluationErrorKind::IncompatibleStore, message)
+    }
+
+    /// Creates a filesystem permission failure.
+    pub fn permission_denied(message: impl Into<String>) -> Self {
+        Self::new(EvaluationErrorKind::PermissionDenied, message)
     }
 
     /// Creates an error for a revision no longer retained by a backend.

@@ -4,15 +4,19 @@ description = "Node-API bindings for the Project Weave authorization engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-napi = { version = "3.4", default-features = false, features = ["napi8"] }
+napi = { version = "3.4", default-features = false, features = ["napi8", "tokio_rt"] }
 napi-derive = "3.3"
-weave-core = { path = "../../crates/weave-core" }
-weave-lmdb = { path = "../../crates/weave-lmdb" }
+weave-core = { package = "project-weave-core", version = "0.1.0", path = "../../crates/weave-core" }
+weave-lmdb = { package = "project-weave-lmdb", version = "0.1.0", path = "../../crates/weave-lmdb" }
 
 [build-dependencies]
 napi-build = "2.2"

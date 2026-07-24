@@ -5,98 +5,115 @@ sidebar_position: 4
 
 # API reference
 
-The Node SDK exports `WeaveEngine`. Rust exposes the same semantics through `weave-core`.
+The Node package exports `WeaveEngine`, `validateModel`, `inspectStore`,
+`planMigration`, `migrateStore`, `restoreBackup`, and `importLogical`.
+Node 22 and 24 are supported.
 
-## Constructor
+## Engine
 
 ```ts
-new WeaveEngine(model: string, limits?: {
-  maxDepth?: number
-  maxWork?: number
-  maxWitnessTuples?: number
-  maxPageSize?: number
-  maxWriteBatch?: number
-}, storage?: {
+new WeaveEngine(model: string, limits?, {
   kind: 'memory' | 'lmdb'
   path?: string
   mapSizeMb?: number
   maxReaders?: number
   maxHistoryRevisions?: number
-  restoreFrom?: string
-})
+}?)
 ```
 
-Memory remains the default. LMDB requires `path`; its optional sizing values must be positive integers.
-`maxWork` bounds check traversal and reverse-index candidate evaluation for `listObjects`.
+Memory is the default. Opening an existing LMDB store validates its schema and
+active model; it never migrates or activates anything.
 
-## Mutations
+`check(request, revision?)` is the synchronous low-overhead path. Every
+potentially large or blocking operation returns a Promise:
 
 ```ts
-engine.write([{
-  operation: 'touch' | 'delete',
-  tuple: { tenant, resource, relation, subject }
-}], expectedRevision?): string
+await engine.write(mutations, expectedRevision?)
+await engine.batchCheck(requests, revision?)
+await engine.runAssertions(source, revision?)
+await engine.listObjects(input)
+await engine.listSubjects(input)
+await engine.readRelationships(filter, revision, pageSize, cursor?)
+await engine.deleteRelationships(filter, expectedRevision?)
+await engine.activationDryRun(candidate)
+await engine.activateModel(candidate, expectedRevision)
+await engine.modelHistory(afterRevision, limit)
+await engine.backup(path)
+await engine.exportLogical(path, revision?)
+await engine.pruneHistory()
+await engine.verifyIntegrity(full?)
+await engine.clearStaleReaders()
 ```
 
-The returned token identifies both the immutable model and tuple snapshot, for example `m…:r42`. Passing `expectedRevision` makes the write fail with `WEAVE_REVISION_CONFLICT` if another writer advanced first. Duplicate touches and missing deletes are no-ops.
+Call `engine.close()` during shutdown. It is idempotent; already queued work may
+finish, while new calls fail with `WEAVE_CLOSED`.
 
-## Check
+## Checks
 
 ```ts
-engine.check({
+const decision = engine.check({
   tenant,
   subject,
   permission,
   resource,
-  context?: [{ name, value: boolean }]
-}, revision?): Decision
+  context?: [{ name, value: boolean }],
+  contextualTuples?: [{ tenant, resource, relation, subject }],
+  correlationId?: string
+}, revision?)
 ```
 
-`batchCheck(requests, revision?)` evaluates several requests at one coherent snapshot. Every decision includes its bounded allow witness.
+Contextual tuples are bounded, request-scoped, and never persisted. A decision
+contains `outcome: 'allow' | 'deny' | 'indeterminate'`, `allowed`, the exact
+model-plus-data `revision`, a bounded witness, and deterministic cost counters.
+Only `allowed === true` authorizes.
+
+`batchCheck` preserves order and correlation IDs. A store or revision failure
+rejects the Promise; request-specific failures are returned on the individual
+item without discarding other results.
+
+## Listings and relationships
+
+`listObjects` answers “what can this subject access?” and `listSubjects` answers
+“who can access this resource?” Both use indexes for direct edges, nested
+groups, traversal, wildcards, and exclusions. A wildcard `listSubjects` page
+sets `wildcard: true`; its `subjects` are the excluded concrete subjects.
+
+All `nextCursor` values are opaque, versioned strings bound to the exact
+revision and query. Pass them back unchanged. Context-only permissions that
+cannot derive a complete candidate set fail with `WEAVE_UNINDEXED_LIST` rather
+than scanning the store.
+
+Mutations use literal operations:
 
 ```ts
-interface Decision {
-  outcome: 'allow' | 'deny' | 'indeterminate'
-  allowed: boolean
-  revision: string
-  witness: string[]
-  witnessTruncated: boolean
-  cost: {
-    work: number
-    tuplesRead: number
-    maxDepth: number
-  }
-}
+await engine.write([{
+  operation: 'touch' | 'delete',
+  tuple: { tenant, resource, relation, subject }
+}], expectedRevision?)
 ```
 
-## List objects
+The optimistic precondition prevents lost updates. Duplicate touches and
+missing deletes are no-ops.
 
-```ts
-engine.listObjects({
-  tenant,
-  subject,
-  permission,
-  objectType,
-  pageSize,
-  cursor?
-})
-```
+## Model lifecycle and recovery
 
-The first page uses the latest revision. Every subsequent cursor remains bound to its original revision, tenant, subject, permission, and object type. Direct grants, nested groups, exclusions, and recursive traversal use reverse indexes. Permissions that can grant without an indexed relationship are rejected instead of scanning every object.
+`validateModel` compiles without opening storage. `activationDryRun` validates
+distinct live tuple shapes, then `activateModel(candidate, expectedRevision)`
+performs one compare-and-swap activation. Historical model source and tuple
+data remain resolvable for every retained authorization revision.
 
-## Relationship management
+`backup` produces a checksummed physical LMDB artifact for fast same-platform
+recovery. `restoreBackup(backup, emptyTarget)` verifies before publishing and
+returns the persisted model source. `exportLogical` and
+`importLogical(source, emptyTarget)` provide the versioned backend-independent
+transfer path.
 
-`readRelationships(filter, revision, pageSize, after?)` returns a deterministic exact-revision page. Filters always require `tenant` and may include an exact `resource`, `relation`, or `subject`. Use `nextCursor` as `after` for the next page.
+`inspectStore` is read-only. A legacy store opens only after explicit
+`planMigration` and `migrateStore`.
 
-`deleteRelationships(filter, expectedRevision?)` deletes every matching tuple atomically, up to `maxWriteBatch`. Use paged reads plus preconditioned writes for larger migrations. `write` already serves as bounded bulk import; paged reads serve as export.
+## Errors
 
-For LMDB, `backup(path)`, `pruneHistory()`, and `storageStats()` expose recovery and capacity operations. Restore uses constructor storage options `{ kind: 'lmdb', path: newEmptyPath, restoreFrom: backupPath }`.
-
-## Outcomes
-
-- `allow`: the permission was established.
-- `deny`: complete bounded evaluation found no grant, or an exclusion applied.
-- `indeterminate`: required condition context was missing.
-- thrown error: inspect `error.code`, such as `WEAVE_INVALID_ARGUMENT`, `WEAVE_REVISION_CONFLICT`, `WEAVE_REVISION_UNAVAILABLE`, `WEAVE_MODEL_MISMATCH`, `WEAVE_BUDGET_EXCEEDED`, `WEAVE_STORAGE_CAPACITY`, or `WEAVE_STORE_UNAVAILABLE`.
-
-Only `allowed === true` authorizes an operation.
+Thrown errors have stable `WEAVE_*` codes. Storage capacity, reader exhaustion,
+map resize/reopen, corruption, incompatibility, permissions, revision
+conflicts, and general I/O are distinct. Treat all thrown errors and every
+non-allow outcome as unauthorized.

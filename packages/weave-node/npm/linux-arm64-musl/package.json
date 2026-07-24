@@ -1,0 +1,12 @@
+{
+  "name": "@project-weave/node-linux-arm64-musl",
+  "version": "0.1.0",
+  "main": "weave.linux-arm64-musl.node",
+  "files": ["weave.linux-arm64-musl.node"],
+  "os": ["linux"],
+  "cpu": ["arm64"],
+  "libc": ["musl"],
+  "engines": {"node": ">=22"},
+  "license": "MIT",
+  "publishConfig": {"access": "public", "provenance": true}
+}

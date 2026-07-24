@@ -156,6 +156,11 @@ impl EntityRef {
         Self::with_optional_relation(kind.into(), id.into(), Some(relation.into()))
     }
 
+    /// Creates a type-bound wildcard subject such as `user:*`.
+    pub fn wildcard(kind: impl Into<String>) -> Result<Self, InputError> {
+        Self::new(kind, "*")
+    }
+
     fn with_optional_relation(
         kind: String,
         id: String,
@@ -192,6 +197,12 @@ impl EntityRef {
     #[must_use]
     pub const fn relation(&self) -> Option<&Name> {
         self.relation.as_ref()
+    }
+
+    /// Returns whether this reference denotes every subject of its type.
+    #[must_use]
+    pub fn is_wildcard(&self) -> bool {
+        self.id == "*"
     }
 
     pub(crate) fn without_relation(&self) -> Self {
@@ -318,6 +329,18 @@ impl RelationshipTuple {
             return Err(InputError::new(
                 InputErrorKind::InvalidResource,
                 "a tuple resource cannot be a subject set",
+            ));
+        }
+        if resource.is_wildcard() {
+            return Err(InputError::new(
+                InputErrorKind::InvalidResource,
+                "a tuple resource cannot be a wildcard",
+            ));
+        }
+        if subject.is_wildcard() && subject.relation.is_some() {
+            return Err(InputError::new(
+                InputErrorKind::InvalidResource,
+                "a wildcard subject cannot be a subject set",
             ));
         }
         Ok(Self {

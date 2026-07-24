@@ -6,8 +6,7 @@ indexed reverse lookup, scale, concurrency, concurrent writes, reopen time,
 disk use, linked binary size, and kill-during-commit recovery.
 
 ```sh
-PATH=/Users/ash/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin \
-  cargo run --release -- run --profile full
+cargo run --release -- run --profile full
 ```
 
 Generated database files live below the repository `target/` directory. The

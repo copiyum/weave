@@ -3,6 +3,7 @@ name = "weave-storage-bakeoff"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "weave-storage-bakeoff"
 
 [workspace]
 
@@ -15,7 +16,7 @@ redb = "4.1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-weave-core = { path = "../../crates/weave-core" }
+weave-core = { package = "project-weave-core", path = "../../crates/weave-core" }
 
 [profile.release]
 debug = "line-tables-only"

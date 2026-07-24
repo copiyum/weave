@@ -8,9 +8,9 @@ use std::time::Instant;
 use tempfile::TempDir;
 use weave_core::{
     CheckRequest, EntityRef, EvaluationLimits, Evaluator, ListObjectsRequest, Mutation,
-    RelationshipTuple, TenantId, compile_model,
+    RelationshipReader, RelationshipTuple, TenantId, compile_model,
 };
-use weave_lmdb::LmdbStore;
+use weave_lmdb::{LmdbOptions, LmdbStore};
 
 const MODEL: &str = r#"
 model benchmark_v1
@@ -35,24 +35,36 @@ fn main() -> Result<(), Box<dyn Error>> {
     let tenant = TenantId::new("acme")?;
     let alice = EntityRef::new("user", "alice")?;
     let bob = EntityRef::new("user", "bob")?;
-    let store = Arc::new(LmdbStore::open(directory.path(), &model)?);
-    let mutations = (0..tuple_count)
-        .map(|index| {
-            RelationshipTuple::new(
-                tenant.clone(),
-                EntityRef::new("document", format!("doc-{index:09}"))?,
-                "viewer",
-                if index % 100 == 0 {
-                    alice.clone()
-                } else {
-                    bob.clone()
-                },
-            )
-            .map(Mutation::Touch)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let limits = EvaluationLimits {
+        max_work: tuple_count.saturating_add(10_000),
+        ..EvaluationLimits::default()
+    };
+    let store = Arc::new(LmdbStore::open_with_options(
+        directory.path(),
+        &model,
+        LmdbOptions::new().max_history_revisions(128),
+    )?);
     let load_started = Instant::now();
-    let revision = store.write(&model, &mutations)?;
+    let mut revision = store.latest_revision()?;
+    for start in (0..tuple_count).step_by(100_000) {
+        let end = start.saturating_add(100_000).min(tuple_count);
+        let mutations = (start..end)
+            .map(|index| {
+                RelationshipTuple::new(
+                    tenant.clone(),
+                    EntityRef::new("document", format!("doc-{index:09}"))?,
+                    "viewer",
+                    if index % 100 == 0 {
+                        alice.clone()
+                    } else {
+                        bob.clone()
+                    },
+                )
+                .map(Mutation::Touch)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        revision = store.write(&model, &mutations)?;
+    }
     store.sync()?;
     let load_elapsed = load_started.elapsed();
     let request = CheckRequest::new(
@@ -63,10 +75,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
 
     for _ in 0..10_000 {
-        black_box(
-            Evaluator::new(&model, store.as_ref(), EvaluationLimits::default())
-                .check(&request, revision)?,
-        );
+        black_box(Evaluator::new(&model, store.as_ref(), limits).check(&request, revision)?);
     }
 
     println!(
@@ -84,6 +93,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             revision,
             readers,
             check_count,
+            limits,
         )?;
         latencies.sort_unstable();
         println!(
@@ -97,7 +107,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let evaluator = Evaluator::new(&model, store.as_ref(), EvaluationLimits::default());
+    let evaluator = Evaluator::new(&model, store.as_ref(), limits);
     let batch = vec![request; 64];
     let started = Instant::now();
     for _ in 0..2_000 {
@@ -123,6 +133,39 @@ fn main() -> Result<(), Box<dyn Error>> {
         percentile(&list_latencies, 95) as f64 / 1_000.0,
         percentile(&list_latencies, 99) as f64 / 1_000.0,
     );
+
+    let churn_tuple = RelationshipTuple::new(
+        TenantId::new("acme")?,
+        EntityRef::new("document", "prune-boundary")?,
+        "viewer",
+        EntityRef::new("user", "alice")?,
+    )?;
+    let churn_request = CheckRequest::new(
+        TenantId::new("acme")?,
+        EntityRef::new("user", "alice")?,
+        "view",
+        EntityRef::new("document", "prune-boundary")?,
+    )?;
+    let mut boundary_latencies = Vec::with_capacity(256);
+    for generation in 0..256 {
+        let mutation = if generation & 1 == 0 {
+            Mutation::Touch(churn_tuple.clone())
+        } else {
+            Mutation::Delete(churn_tuple.clone())
+        };
+        let started = Instant::now();
+        let revision = store.write(&model, &[mutation])?;
+        black_box(Evaluator::new(&model, store.as_ref(), limits).check(&churn_request, revision)?);
+        boundary_latencies.push(started.elapsed().as_nanos() as u64);
+    }
+    boundary_latencies.sort_unstable();
+    println!(
+        "prune_boundary revisions=256 retention=128 p50_us={:.2} p95_us={:.2} p99_us={:.2} oldest={}",
+        percentile(&boundary_latencies, 50) as f64 / 1_000.0,
+        percentile(&boundary_latencies, 95) as f64 / 1_000.0,
+        percentile(&boundary_latencies, 99) as f64 / 1_000.0,
+        store.stats()?.oldest_relationship_revision,
+    );
     Ok(())
 }
 
@@ -133,6 +176,7 @@ fn concurrent_checks(
     revision: weave_core::AuthorizationRevision,
     readers: usize,
     operations: usize,
+    limits: EvaluationLimits,
 ) -> Result<(Vec<u64>, std::time::Duration), Box<dyn Error>> {
     let barrier = Arc::new(Barrier::new(readers + 1));
     let per_reader = operations / readers;
@@ -143,7 +187,7 @@ fn concurrent_checks(
         let request = request.clone();
         let barrier = Arc::clone(&barrier);
         handles.push(thread::spawn(move || -> Result<Vec<u64>, String> {
-            let evaluator = Evaluator::new(&model, store.as_ref(), EvaluationLimits::default());
+            let evaluator = Evaluator::new(&model, store.as_ref(), limits);
             let mut samples = Vec::with_capacity(per_reader);
             barrier.wait();
             for _ in 0..per_reader {

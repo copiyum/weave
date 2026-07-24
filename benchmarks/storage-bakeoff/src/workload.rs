@@ -546,6 +546,7 @@ const fn evaluation_limits() -> EvaluationLimits {
         max_witness_tuples: 256,
         max_page_size: 1_000,
         max_write_batch: 100_000,
+        max_contextual_tuples: 1_000,
     }
 }
 

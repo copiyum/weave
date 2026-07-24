@@ -180,6 +180,7 @@ impl EntityType {
 /// Canonical, typed authorization intermediate representation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthIr {
+    version: u32,
     id: ModelId,
     name: Name,
     contexts: BTreeMap<Name, ContextSchema>,
@@ -187,7 +188,26 @@ pub struct AuthIr {
     types: BTreeMap<Name, EntityType>,
 }
 
+/// Bounded compatibility result for a candidate model.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelCompatibilityReport {
+    /// Number of distinct tuple shapes checked.
+    pub checked_shapes: u64,
+    /// Number of live tuples represented by those shapes.
+    pub checked_tuples: u64,
+    /// Number of live tuples incompatible with the candidate.
+    pub incompatible_tuples: u64,
+    /// Bounded structural examples.
+    pub samples: Vec<String>,
+}
+
 impl AuthIr {
+    /// Returns the authorization model language version.
+    #[must_use]
+    pub const fn language_version(&self) -> u32 {
+        self.version
+    }
+
     /// Returns the stable identity of this canonical model.
     #[must_use]
     pub const fn id(&self) -> ModelId {
@@ -220,7 +240,7 @@ impl AuthIr {
     /// Produces a deterministic representation suitable for fixtures and hashing.
     #[must_use]
     pub fn canonical_text(&self) -> String {
-        let mut output = format!("model {}\n", self.name);
+        let mut output = format!("schema v{}\nmodel {}\n", self.version, self.name);
         for (context_name, context) in &self.contexts {
             output.push_str(&format!("context {context_name} {{\n"));
             for field_name in &context.fields {
@@ -262,26 +282,37 @@ impl AuthIr {
 
     /// Validates that a relationship tuple conforms to this model.
     pub fn validate_tuple(&self, tuple: &RelationshipTuple) -> Result<(), InputError> {
-        let entity_type = self.types.get(tuple.resource().kind()).ok_or_else(|| {
+        self.validate_tuple_shape(
+            tuple.resource().kind(),
+            tuple.relation(),
+            tuple.subject().kind(),
+            tuple.subject().relation(),
+        )
+    }
+
+    /// Validates the structural fields shared by one or more relationship tuples.
+    pub fn validate_tuple_shape(
+        &self,
+        resource_kind: &Name,
+        relation_name: &Name,
+        subject_kind: &Name,
+        subject_relation: Option<&Name>,
+    ) -> Result<(), InputError> {
+        let entity_type = self.types.get(resource_kind).ok_or_else(|| {
             InputError::new(
                 InputErrorKind::UnknownType,
-                format!("unknown resource type `{}`", tuple.resource().kind()),
+                format!("unknown resource type `{resource_kind}`"),
             )
         })?;
-        let relation = entity_type.relations.get(tuple.relation()).ok_or_else(|| {
+        let relation = entity_type.relations.get(relation_name).ok_or_else(|| {
             InputError::new(
                 InputErrorKind::UnknownRelation,
-                format!(
-                    "unknown relation `{}.{}`",
-                    tuple.resource().kind(),
-                    tuple.relation()
-                ),
+                format!("unknown relation `{resource_kind}.{relation_name}`"),
             )
         })?;
 
         let allowed = relation.subjects.iter().any(|subject_type| {
-            subject_type.kind == *tuple.subject().kind()
-                && subject_type.relation.as_ref() == tuple.subject().relation()
+            subject_type.kind == *subject_kind && subject_type.relation.as_ref() == subject_relation
         });
         if allowed {
             Ok(())
@@ -289,10 +320,9 @@ impl AuthIr {
             Err(InputError::new(
                 InputErrorKind::InvalidSubjectType,
                 format!(
-                    "subject `{}` is not allowed by `{}.{}`",
-                    tuple.subject(),
-                    tuple.resource().kind(),
-                    tuple.relation()
+                    "subject shape `{subject_kind}{}` is not allowed by \
+                     `{resource_kind}.{relation_name}`",
+                    subject_relation.map_or_else(String::new, |name| format!("#{name}"))
                 ),
             ))
         }
@@ -327,6 +357,7 @@ pub fn compile_model(source: &str) -> Result<AuthIr, ModelError> {
 
 fn compile(parsed: ParsedModel) -> Result<AuthIr, ModelError> {
     let ParsedModel {
+        version,
         name,
         contexts,
         conditions,
@@ -379,13 +410,17 @@ fn compile(parsed: ParsedModel) -> Result<AuthIr, ModelError> {
     validate_stratification(&types)?;
 
     let mut model = AuthIr {
+        version,
         id: ModelId::from_bytes([0; 32]),
         name: model_name,
         contexts,
         conditions,
         types,
     };
-    model.id = ModelId::from_bytes(*blake3::hash(model.canonical_text().as_bytes()).as_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"weave-authorization-model\0");
+    hasher.update(model.canonical_text().as_bytes());
+    model.id = ModelId::from_bytes(*hasher.finalize().as_bytes());
     Ok(model)
 }
 
@@ -642,13 +677,13 @@ fn validate_subject_types(types: &BTreeMap<Name, RawType>) -> Result<(), ModelEr
                         format!("unknown subject type `{}`", subject.kind),
                     )
                 })?;
-                if let Some(relation) = &subject.relation
-                    && !target.relations.contains_key(relation)
-                {
-                    return Err(ModelError::semantic(
-                        ModelErrorKind::UnknownRelation,
-                        format!("unknown subject-set relation `{}#{relation}`", subject.kind),
-                    ));
+                if let Some(relation) = &subject.relation {
+                    if !target.relations.contains_key(relation) {
+                        return Err(ModelError::semantic(
+                            ModelErrorKind::UnknownRelation,
+                            format!("unknown subject-set relation `{}#{relation}`", subject.kind),
+                        ));
+                    }
                 }
             }
         }

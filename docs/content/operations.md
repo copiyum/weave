@@ -5,24 +5,23 @@ sidebar_position: 5
 
 # Limits and testing
 
-## Storage limits
+- Memory is ephemeral and retains full immutable snapshots.
+- LMDB retains a configured revision window and incrementally reclaims expired
+  history, tuple-shape counts, and symbol references.
+- Evaluation, contextual tuples, write batches, witnesses, and pages have hard
+  limits.
+- Conditions are boolean only.
+- LMDB is local-filesystem only and stores plaintext unless the host encrypts
+  it.
+- Weave is embedded: it does not provide networking, identity, replication, or
+  distributed consistency.
 
-- Memory relationships disappear on restart and retain a full immutable, indexed copy of every revision.
-- LMDB automatically retains a bounded revision window and reclaims expired tuple history and symbols.
-- `listObjects` uses reverse indexes for direct grants, nested usersets, exclusions, and recursive traversal. Unindexable context-only grants fail explicitly.
-- Each allow decision carries a bounded witness rather than a full proof tree.
-- Conditions evaluate boolean equality only.
-- Node methods are synchronous. Large imports and exports should use bounded write and read pages.
-
-There is no network server, replication, WASM build, or deployment configuration yet.
-
-## Verify the workspace
+## Verify
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo bench -p weave-lmdb --bench authorization
 
 cd packages/weave-node
 npm ci
@@ -30,23 +29,35 @@ npm test
 npm run typecheck
 ```
 
-Rust and Node run the same cases from `tests/corpus`. Tests cover mutation ordering, exact model/data pairs, optimistic conflicts, indexed recursive listing, retention, backup/restore, crash recovery, and immutable snapshots.
+CI also checks Rust 1.85, Node 22 and 24, ASan/UBSan, dependency advisories,
+license policy, package assembly, and all supported native targets. Rust and
+Node share `tests/corpus`.
 
-## Fuzz the model parser
+## Fuzz
+
+Use nightly explicitly; sanitizers required by cargo-fuzz are unavailable on
+stable Rust:
 
 ```sh
 cargo +nightly fuzz run model_parser -- -runs=10000
+cargo +nightly fuzz run evaluator -- -runs=10000
+cargo +nightly fuzz run logical_decoder -- -runs=10000
+cargo +nightly fuzz run assertion_manifest -- -runs=10000
 ```
 
-Generated fuzz corpus, artifacts, native binaries, build output, logs, and dependencies are ignored by Git.
+CI runs short campaigns on every change and one-hour campaigns weekly.
 
-## Benchmark
+## Benchmarks
 
 ```sh
-cargo run --release -p weave-core --example benchmark -- direct
-cargo run --release -p weave-core --example benchmark -- deep
-cargo run --release -p weave-core --example benchmark -- negative
-cargo run --release -p weave-core --example benchmark -- list
+cargo run --release --manifest-path benchmarks/storage-bakeoff/Cargo.toml -- \
+  run --profile full \
+  --output benchmarks/storage-bakeoff/results/storage-bakeoff.html \
+  --data-dir target/storage-bakeoff-data
+WEAVE_BENCH_TUPLES=1000000 cargo bench -p project-weave-lmdb --bench authorization
 ```
 
-Profiles measure a direct grant, eight-level hierarchy, 1,000-edge denial, and a 100-object page over 1,000 visible resources. Results are machine-local engineering evidence, not service SLOs.
+The full bake-off covers 10K, 1M, 10M, and 25M tuples, hot and reopen paths,
+direct/nested/exclusion/deep checks, batches, indexed listings, 1–128 readers,
+one writer, density, package size, and kill recovery. The production LMDB
+benchmark additionally churns across the incremental pruning boundary.

@@ -7,8 +7,8 @@ use std::sync::{Arc, RwLock};
 
 use crate::{
     AuthIr, AuthorizationRevision, EntityRef, EvaluationError, EvaluationErrorKind, InputError,
-    ModelId, Mutation, Name, RelationshipFilter, RelationshipReader, RelationshipSnapshot,
-    RelationshipTuple, Revision, TenantId,
+    ModelCompatibilityReport, ModelId, Mutation, Name, RelationshipFilter, RelationshipReader,
+    RelationshipSnapshot, RelationshipTuple, Revision, TenantId,
 };
 
 /// Failure while validating or atomically applying in-memory mutations.
@@ -136,10 +136,10 @@ impl MemoryStore {
             return Err(MemoryError::ModelMismatch);
         }
         let actual = AuthorizationRevision::new(current.model, state.latest);
-        if let Some(expected) = expected
-            && expected != actual
-        {
-            return Err(MemoryError::RevisionConflict { expected, actual });
+        if let Some(expected) = expected {
+            if expected != actual {
+                return Err(MemoryError::RevisionConflict { expected, actual });
+            }
         }
         let mut next_snapshot = current.as_ref().clone();
         let mut changed = false;
@@ -172,16 +172,24 @@ impl MemoryStore {
         Ok(AuthorizationRevision::new(model.id(), next_revision))
     }
 
-    /// Validates live tuples and publishes a model-only revision when needed.
-    pub fn activate_model(&self, model: &AuthIr) -> Result<AuthorizationRevision, MemoryError> {
+    /// Validates live tuples and activates a model at one exact expected revision.
+    pub fn activate_model(
+        &self,
+        model: &AuthIr,
+        expected: AuthorizationRevision,
+    ) -> Result<AuthorizationRevision, MemoryError> {
         let mut state = self.state.write().map_err(|_| MemoryError::LockPoisoned)?;
         let current = state
             .snapshots
             .get(&state.latest)
             .ok_or(MemoryError::LockPoisoned)?
             .clone();
+        let actual = AuthorizationRevision::new(current.model, state.latest);
+        if expected != actual {
+            return Err(MemoryError::RevisionConflict { expected, actual });
+        }
         if current.model == model.id() {
-            return Ok(AuthorizationRevision::new(model.id(), state.latest));
+            return Ok(actual);
         }
         for tuple in &current.tuples {
             model.validate_tuple(tuple)?;
@@ -201,6 +209,67 @@ impl MemoryStore {
         );
         state.latest = revision;
         Ok(AuthorizationRevision::new(model.id(), revision))
+    }
+
+    /// Validates a candidate model without changing the active snapshot.
+    pub fn activation_dry_run(
+        &self,
+        model: &AuthIr,
+    ) -> Result<ModelCompatibilityReport, MemoryError> {
+        let state = self.state.read().map_err(|_| MemoryError::LockPoisoned)?;
+        let current = state
+            .snapshots
+            .get(&state.latest)
+            .ok_or(MemoryError::LockPoisoned)?;
+        let mut shapes = BTreeMap::new();
+        for tuple in &current.tuples {
+            *shapes
+                .entry((
+                    tuple.resource().kind().clone(),
+                    tuple.relation().clone(),
+                    tuple.subject().kind().clone(),
+                    tuple.subject().relation().cloned(),
+                ))
+                .or_insert(0_u64) += 1;
+        }
+        let mut report = ModelCompatibilityReport {
+            checked_shapes: shapes.len() as u64,
+            checked_tuples: current.tuples.len() as u64,
+            incompatible_tuples: 0,
+            samples: Vec::new(),
+        };
+        for ((resource, relation, subject, subject_relation), count) in shapes {
+            if model
+                .validate_tuple_shape(&resource, &relation, &subject, subject_relation.as_ref())
+                .is_err()
+            {
+                report.incompatible_tuples = report.incompatible_tuples.saturating_add(count);
+                if report.samples.len() < 16 {
+                    report.samples.push(format!(
+                        "{resource}.{relation} <- {subject}{}",
+                        subject_relation
+                            .as_ref()
+                            .map_or_else(String::new, |name| format!("#{name}"))
+                    ));
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Lists model activations retained by immutable memory snapshots.
+    pub fn model_history(&self) -> Result<Vec<(Revision, ModelId)>, MemoryError> {
+        let state = self.state.read().map_err(|_| MemoryError::LockPoisoned)?;
+        let mut history = Vec::new();
+        for (revision, snapshot) in &state.snapshots {
+            if history
+                .last()
+                .is_none_or(|(_, model)| *model != snapshot.model)
+            {
+                history.push((*revision, snapshot.model));
+            }
+        }
+        Ok(history)
     }
 
     fn snapshot(
@@ -307,15 +376,20 @@ impl RelationshipSnapshot for MemorySnapshot {
         subject: &EntityRef,
         limit: usize,
     ) -> Result<Option<Vec<EntityRef>>, EvaluationError> {
+        let wildcard = EntityRef::wildcard(subject.kind().as_str()).map_err(|error| {
+            EvaluationError::new(EvaluationErrorKind::InvalidRequest, error.to_string())
+        })?;
         Ok(Some(
             relations
                 .iter()
-                .filter_map(|relation| {
-                    self.state.reverse.get(&ReverseKey {
-                        tenant: tenant.clone(),
-                        subject: subject.clone(),
-                        resource_type: resource_type.clone(),
-                        relation: relation.clone(),
+                .flat_map(|relation| {
+                    [subject, &wildcard].into_iter().filter_map(|candidate| {
+                        self.state.reverse.get(&ReverseKey {
+                            tenant: tenant.clone(),
+                            subject: candidate.clone(),
+                            resource_type: resource_type.clone(),
+                            relation: relation.clone(),
+                        })
                     })
                 })
                 .flat_map(BTreeSet::iter)

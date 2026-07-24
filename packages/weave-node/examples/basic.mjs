@@ -1,6 +1,7 @@
-import binding from '../index.js'
+import { WeaveEngine } from '../index.mjs'
 
-const engine = new binding.WeaveEngine(`
+const engine = new WeaveEngine(`
+schema v1
 model example_v1
 type user
 type document {
@@ -9,7 +10,7 @@ type document {
 }
 `)
 
-engine.write([
+await engine.write([
   {
     operation: 'touch',
     tuple: {

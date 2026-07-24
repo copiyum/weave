@@ -180,7 +180,7 @@ fn render_html(report: &Report) -> Result<String> {
     {
         writeln!(
             html,
-            "<h2>Decision from this run</h2><div class=\"card note\"><p><strong>Raw-speed winner: LMDB.</strong> At {} tuples and 128 reader threads it sustained {:.0} checks/s at {:.1} µs p99, versus redb at {:.0} checks/s / {:.1} µs and SQLite at {:.0} checks/s / {:.1} µs.</p><p><strong>Storage-density winner: SQLite.</strong> SQLite remained the smallest and has the least operational uncertainty. redb improved substantially over SQLite on reads but did not beat LMDB and used the most space in this layout. For Weave, the evidence supports SQLite as the conservative durable baseline and LMDB as the performance backend; redb is not the default choice from this run.</p></div>",
+            "<h2>Decision from this run</h2><div class=\"card note\"><p><strong>Raw-speed winner: LMDB.</strong> At {} tuples and 128 reader threads it sustained {:.0} checks/s at {:.1} µs p99, versus redb at {:.0} checks/s / {:.1} µs and SQLite at {:.0} checks/s / {:.1} µs.</p><p><strong>Storage-density winner: SQLite.</strong> SQLite remained the smallest and has the least operational uncertainty. redb improved substantially over SQLite on reads but did not beat LMDB and used the most space in this layout. For Weave, LMDB's decisive steady-state throughput margin justifies it as the durable default; SQLite remains the compact reference backend, and redb is not selected.</p></div>",
             format_count(largest),
             lmdb.operations_per_second,
             lmdb.p99_us,

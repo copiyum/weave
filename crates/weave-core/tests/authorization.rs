@@ -2,8 +2,8 @@ use std::error::Error;
 
 use weave_core::{
     CheckRequest, EntityRef, EvaluationErrorKind, EvaluationLimits, Evaluator, InputErrorKind,
-    ListObjectsRequest, MemoryError, MemoryStore, Mutation, Outcome, RelationshipTuple,
-    RequestContext, TenantId, compile_model,
+    ListObjectsRequest, ListSubjectsRequest, MemoryError, MemoryStore, Mutation, Outcome,
+    RelationshipReader, RelationshipTuple, RequestContext, TenantId, compile_model,
 };
 
 const MODEL: &str = r#"
@@ -98,10 +98,18 @@ fn evaluates_nested_subject_sets_traversal_exclusion_and_batch() -> Result<(), B
     )?;
     let secret = CheckRequest::new(tenant, alice, "view", entity("document", "secret")?)?;
     let decisions = evaluator.batch_check(&[report, secret], revision)?;
+    let report = decisions[0]
+        .result()
+        .as_ref()
+        .map_err(|error| Box::new(error.clone()) as Box<dyn Error>)?;
+    let secret = decisions[1]
+        .result()
+        .as_ref()
+        .map_err(|error| Box::new(error.clone()) as Box<dyn Error>)?;
 
-    assert_eq!(decisions[0].outcome(), Outcome::Allow);
-    assert_eq!(decisions[0].witness().len(), 3);
-    assert_eq!(decisions[1].outcome(), Outcome::Deny);
+    assert_eq!(report.outcome(), Outcome::Allow);
+    assert_eq!(report.witness().len(), 3);
+    assert_eq!(secret.outcome(), Outcome::Deny);
     Ok(())
 }
 
@@ -308,6 +316,115 @@ type document { permission view = trusted(request) }
         .err()
         .ok_or("context-only list unexpectedly scanned all objects")?;
     assert_eq!(error.kind(), EvaluationErrorKind::UnindexedList);
+    Ok(())
+}
+
+#[test]
+fn wildcard_subjects_and_exclusions_support_inverse_lookup() -> Result<(), Box<dyn Error>> {
+    let model = compile_model(MODEL)?;
+    let tenant = TenantId::new("acme")?;
+    let store = MemoryStore::new(&model);
+    let document = entity("document", "public")?;
+    let alice = entity("user", "alice")?;
+    let bob = entity("user", "bob")?;
+    let revision = store.write(
+        &model,
+        &[
+            Mutation::Touch(tuple(
+                &tenant,
+                "document",
+                "public",
+                "viewer",
+                EntityRef::wildcard("user")?,
+            )?),
+            Mutation::Touch(tuple(
+                &tenant,
+                "document",
+                "public",
+                "blocked",
+                alice.clone(),
+            )?),
+        ],
+    )?;
+    let evaluator = Evaluator::new(&model, &store, EvaluationLimits::default());
+    assert_eq!(
+        evaluator
+            .check(
+                &CheckRequest::new(tenant.clone(), alice, "view", document.clone())?,
+                revision,
+            )?
+            .outcome(),
+        Outcome::Deny
+    );
+    assert_eq!(
+        evaluator
+            .check(
+                &CheckRequest::new(tenant.clone(), bob, "view", document.clone())?,
+                revision,
+            )?
+            .outcome(),
+        Outcome::Allow
+    );
+    let page = evaluator.list_subjects(
+        &ListSubjectsRequest::new(tenant, document, "view", "user", 10, None)?,
+        revision,
+    )?;
+    assert!(page.wildcard());
+    assert_eq!(page.subjects(), &[entity("user", "alice")?]);
+    Ok(())
+}
+
+#[test]
+fn contextual_tuples_are_bounded_ephemeral_and_indexed() -> Result<(), Box<dyn Error>> {
+    let model = compile_model(MODEL)?;
+    let tenant = TenantId::new("acme")?;
+    let alice = entity("user", "alice")?;
+    let document = entity("document", "draft")?;
+    let store = MemoryStore::new(&model);
+    let revision = store.latest_revision()?;
+    let contextual = tuple(&tenant, "document", "draft", "viewer", alice.clone())?;
+    let evaluator = Evaluator::new(&model, &store, EvaluationLimits::default());
+    let decision = evaluator.check(
+        &CheckRequest::new(tenant.clone(), alice.clone(), "view", document)?
+            .with_contextual_tuples(vec![contextual.clone()]),
+        revision,
+    )?;
+    assert_eq!(decision.outcome(), Outcome::Allow);
+    let page = evaluator.list_objects(
+        &ListObjectsRequest::new(tenant, alice, "view", "document", 10, None)?
+            .with_contextual_tuples(vec![contextual]),
+        revision,
+    )?;
+    assert_eq!(page.objects(), &[entity("document", "draft")?]);
+    assert_eq!(store.latest_revision()?, revision);
+    Ok(())
+}
+
+#[test]
+fn batch_returns_item_errors_with_correlation_ids() -> Result<(), Box<dyn Error>> {
+    let model = compile_model(MODEL)?;
+    let tenant = TenantId::new("acme")?;
+    let alice = entity("user", "alice")?;
+    let store = MemoryStore::new(&model);
+    let revision = store.latest_revision()?;
+    let good = CheckRequest::new(
+        tenant.clone(),
+        alice.clone(),
+        "view",
+        entity("document", "report")?,
+    )?
+    .with_correlation_id("good")?;
+    let bad = CheckRequest::new(tenant, alice, "missing", entity("document", "report")?)?
+        .with_correlation_id("bad")?;
+    let results = Evaluator::new(&model, &store, EvaluationLimits::default())
+        .batch_check(&[good, bad], revision)?;
+    assert_eq!(results[0].correlation_id(), Some("good"));
+    assert!(results[0].result().is_ok());
+    assert_eq!(results[1].correlation_id(), Some("bad"));
+    assert!(matches!(
+        results[1].result(),
+        Err(error) if error.kind() == EvaluationErrorKind::InvalidRequest
+    ));
     Ok(())
 }
 

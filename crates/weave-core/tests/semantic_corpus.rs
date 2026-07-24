@@ -2,7 +2,7 @@ use std::error::Error;
 
 use weave_core::{
     CheckRequest, EntityRef, EvaluationLimits, Evaluator, MemoryStore, Mutation, Outcome,
-    RelationshipTuple, RequestContext, TenantId, compile_model,
+    RelationshipTuple, RequestContext, TenantId, compile_model, parse_model_assertions,
 };
 
 const MODEL: &str = include_str!("../../../tests/corpus/workspace.model");
@@ -44,6 +44,12 @@ fn shared_semantic_corpus_matches_rust_engine() -> Result<(), Box<dyn Error>> {
         .collect::<Result<Vec<_>, _>>()?;
     let revision = store.write(&model, &mutations)?;
     let evaluator = Evaluator::new(&model, &store, EvaluationLimits::default());
+    let assertions = parse_model_assertions(CHECKS)?;
+    assert!(
+        evaluator
+            .run_assertions(&assertions, revision)?
+            .compatible()
+    );
 
     for line in data_lines(CHECKS) {
         let fields: Vec<_> = line.split('|').collect();

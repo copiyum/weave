@@ -18,9 +18,10 @@ npm run build
 Create an engine and write a relationship:
 
 ```js
-import binding from './packages/weave-node/index.js'
+import { WeaveEngine } from '@project-weave/node'
 
-const engine = new binding.WeaveEngine(`
+const engine = new WeaveEngine(`
+schema v1
 model demo_v1
 type user
 type document {
@@ -29,7 +30,7 @@ type document {
 }
 `)
 
-engine.write([{
+await engine.write([{
   operation: 'touch',
   tuple: {
     tenant: 'acme',
@@ -50,7 +51,7 @@ const decision = engine.check({
 For relationships that survive restarts, select LMDB when constructing the engine:
 
 ```js
-const engine = new binding.WeaveEngine(model, undefined, {
+const engine = new WeaveEngine(model, undefined, {
   kind: 'lmdb',
   path: './data/weave',
   mapSizeMb: 262144,
@@ -73,18 +74,19 @@ if (decision.allowed !== true) {
 
 ## Rust
 
-During the MVP, consume the workspace crates by path:
+The published Rust packages keep the short library names `weave_core` and
+`weave_lmdb`:
 
 ```toml
 [dependencies]
-weave-core = { path = "crates/weave-core" }
-weave-lmdb = { path = "crates/weave-lmdb" }
+weave-core = { package = "project-weave-core", version = "0.1" }
+weave-lmdb = { package = "project-weave-lmdb", version = "0.1" }
 ```
 
 Run the complete example:
 
 ```sh
-cargo run -p weave-core --example basic
+cargo run -p project-weave-core --example basic
 ```
 
 ## Application lifecycle
@@ -94,5 +96,6 @@ cargo run -p weave-core --example basic
 3. Check authorization immediately before protected business logic.
 4. Apply sharing and revocation changes with atomic mutation batches.
 5. Record decision outcome, revision, and cost—not private tuple data—in application telemetry.
+6. Call `engine.close()` during shutdown; queued Promise operations finish first.
 
 Memory storage is ephemeral. LMDB persists relationships, exact retained revisions, and model activation history across restarts and processes.

@@ -2,6 +2,7 @@ use crate::error::{ModelError, ModelErrorKind};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ParsedModel {
+    pub(crate) version: u32,
     pub(crate) name: String,
     pub(crate) contexts: Vec<ParsedContext>,
     pub(crate) conditions: Vec<ParsedCondition>,
@@ -202,6 +203,16 @@ impl Parser {
     }
 
     fn parse_model(mut self) -> Result<ParsedModel, ModelError> {
+        let version = if self.at_word("schema") {
+            self.expect_word("schema")?;
+            let version = self.take_identifier("schema version")?;
+            if version != "v1" {
+                return Err(self.error("unsupported schema version; expected `v1`"));
+            }
+            1
+        } else {
+            1
+        };
         self.expect_word("model")?;
         let name = self.take_identifier("model name")?;
         let mut contexts = Vec::new();
@@ -225,6 +236,7 @@ impl Parser {
         }
 
         Ok(ParsedModel {
+            version,
             name,
             contexts,
             conditions,
