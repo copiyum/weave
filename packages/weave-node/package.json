@@ -54,7 +54,7 @@
     "@project-weave/node-win32-x64-msvc": "0.1.0"
   },
   "devDependencies": {
-    "@napi-rs/cli": "3.7.3",
+    "@napi-rs/cli": "3.7.4",
     "typescript": "7.0.2"
   },
   "engines": {
