@@ -16,7 +16,7 @@ name = "weave_lmdb"
 
 [dependencies]
 blake3 = "1.8"
-heed = "=0.22.0"
+heed = "=0.22.1"
 weave-core = { package = "project-weave-core", version = "0.1.0", path = "../weave-core" }
 
 [dev-dependencies]
